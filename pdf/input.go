@@ -16,7 +16,13 @@ type pointerDrag struct {
 	link  int
 }
 
-func (v *Viewer) zoomCentered(zoom float32) { v.setZoom(zoom, v.width/2, v.height/2) }
+func (v *Viewer) zoomCentered(zoom float32) { v.zoomImmediately(zoom, v.width/2, v.height/2) }
+
+func (v *Viewer) zoomImmediately(zoom, x, y float32) {
+	if v.setZoom(zoom, x, y) || v.zoomGesture.active() {
+		v.zoomGesture = zoomGesture{x: x, y: y, settled: true}
+	}
+}
 
 func (v *Viewer) viewportInput(services ui.Services) func(ui.InputEvent) bool {
 	return func(ev ui.InputEvent) bool {
@@ -28,7 +34,12 @@ func (v *Viewer) viewportInput(services ui.Services) func(ui.InputEvent) bool {
 				v.pendingNavigation = nil
 			}
 			if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.DY != 0 {
-				v.setZoom(v.zoom*float32(math.Exp(-float64(ev.DY)/160)), ev.X, ev.Y)
+				zoom := v.zoom * float32(math.Exp(-float64(ev.DY)/160))
+				if ev.Precise {
+					v.zoomContinuously(ev, zoom, ev.X, ev.Y)
+				} else {
+					v.zoomImmediately(zoom, ev.X, ev.Y)
+				}
 				return true
 			}
 		}
@@ -40,8 +51,14 @@ func (v *Viewer) pinch(ev ui.InputEvent, x, y float32) bool {
 	if ev.Scale <= 0 {
 		return false
 	}
-	v.setZoom(v.zoom*ev.Scale, x, y)
+	v.zoomContinuously(ev, v.zoom*ev.Scale, x, y)
 	return true
+}
+
+func (v *Viewer) zoomContinuously(ev ui.InputEvent, zoom, x, y float32) {
+	if v.setZoom(zoom, x, y) {
+		v.zoomGesture = zoomGesture{until: ev.Time.Add(zoomSettleDelay), x: x, y: y}
+	}
 }
 
 func (v *Viewer) keyInput(ev ui.InputEvent, services ui.Services) bool {
@@ -193,7 +210,8 @@ func (v *Viewer) goToDestination(index int, dest pdfium.Destination) {
 			position.Y = area.Y
 		}
 	}
-	v.zoom = max(0.5, min(4, float32(scale/baseScale)))
+	v.zoomGesture = zoomGesture{}
+	v.zoom = v.clampZoom(float32(scale / baseScale))
 	vp.Zoom = v.zoom
 	v.layout = fitLayout(v.layout.Geometry, vp)
 	page := v.layout.page(index)

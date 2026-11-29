@@ -23,7 +23,7 @@ import (
     "github.com/gvenusleo/mygo-pdf/pdf"
 )
 
-func newPreview(ctx context.Context, data []byte) *mygo.Window {
+func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
     var viewer *pdf.Viewer
     window := mygo.NewWindow(mygo.WindowOptions{
         Title: "PDF Preview",
@@ -33,9 +33,14 @@ func newPreview(ctx context.Context, data []byte) *mygo.Window {
             }
         }),
     })
-    viewer = pdf.NewViewer(window, pdf.Options{})
+    var err error
+    viewer, err = pdf.NewViewer(window, pdf.Options{MinZoom: 0.75, MaxZoom: 6})
+    if err != nil {
+        window.Close()
+        return nil, err
+    }
     viewer.LoadBytes(ctx, data, pdf.OpenDocument)
-    return window
+    return window, nil
 }
 ```
 
@@ -68,6 +73,8 @@ The viewer draws the scrollable PDF and handles selection, links, the context me
 | Bookmarks | `ReadOutline` returns an `OutlineResult` on the UI thread. Render its `Entries` in the host and pass the selected entry back to `GoToOutline`. |
 | Search | `Find` navigates to the next or previous match. Read `State.Find` for progress and results, and call `ClearFind` to clear the highlight. |
 | External actions | Use `Options.OnLink` for validated external URLs. Use `Options.OpenExternal` and `Options.CanOpenExternal` to offer opening the original file. |
+
+Set `Options.MinZoom` and `Options.MaxZoom` when creating the viewer. Each bound is relative to the current fit scale. The bounds must be between 2^-24 and 8, and the range must contain `1`. A zero field uses that bound's default (`0.5` or `4`). The limits apply to gestures, commands and PDF destinations. Read `State.MinZoom` and `State.MaxZoom` to disable host zoom controls at the limits.
 
 Set `Options.Labels` or use `ChineseLabels()` to customize the viewer's built-in labels. The viewer closes with its window. To remove it earlier, call `Close` on the UI thread and wait on `Done` off that thread if you need to wait for native resources to be released.
 

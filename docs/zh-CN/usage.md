@@ -23,7 +23,7 @@ import (
     "github.com/gvenusleo/mygo-pdf/pdf"
 )
 
-func newPreview(ctx context.Context, data []byte) *mygo.Window {
+func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
     var viewer *pdf.Viewer
     window := mygo.NewWindow(mygo.WindowOptions{
         Title: "PDF Preview",
@@ -33,9 +33,14 @@ func newPreview(ctx context.Context, data []byte) *mygo.Window {
             }
         }),
     })
-    viewer = pdf.NewViewer(window, pdf.Options{})
+    var err error
+    viewer, err = pdf.NewViewer(window, pdf.Options{MinZoom: 0.75, MaxZoom: 6})
+    if err != nil {
+        window.Close()
+        return nil, err
+    }
     viewer.LoadBytes(ctx, data, pdf.OpenDocument)
-    return window
+    return window, nil
 }
 ```
 
@@ -68,6 +73,8 @@ func newPreview(ctx context.Context, data []byte) *mygo.Window {
 | 书签 | `ReadOutline` 在 UI 线程回调 `OutlineResult`。宿主渲染 `Entries`，再把选中的条目传回 `GoToOutline`。 |
 | 搜索 | `Find` 跳到下一处或上一处匹配。通过 `State.Find` 读取进度和结果，通过 `ClearFind` 清除高亮。 |
 | 外部操作 | `Options.OnLink` 处理经过校验的外部链接。用 `Options.OpenExternal` 和 `Options.CanOpenExternal` 提供打开原文件的操作。 |
+
+创建查看器时可设置 `Options.MinZoom` 和 `Options.MaxZoom`。两个边界都以当前适配比例为基准，须在 2^-24 到 8 之间，且范围必须包含 `1`。字段为零时使用对应的默认值 `0.5` 或 `4`。手势、缩放命令和 PDF 跳转都受此范围限制。宿主可读取 `State.MinZoom` 和 `State.MaxZoom`，在到达边界时禁用缩放控件。
 
 可以设置 `Options.Labels`，或用 `ChineseLabels()` 定制查看器自带的标签。窗口关闭时，查看器也会关闭。要提前移除查看器，请在 UI 线程调用 `Close`。如需确认原生资源已经释放，请在 UI 线程之外等待 `Done`。
 

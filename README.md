@@ -28,7 +28,10 @@ The [example](examples/viewer) opens a bundled two-page PDF. Use **Open PDF** to
 Import `github.com/gvenusleo/mygo-pdf/pdf` in your MyGo app. Create one viewer on the window's UI thread, load your PDF bytes and call `View` from the window's content callback.
 
 ```go
-viewer := pdf.NewViewer(window, pdf.Options{})
+viewer, err := pdf.NewViewer(window, pdf.Options{})
+if err != nil {
+    return err
+}
 viewer.LoadBytes(ctx, data, pdf.OpenDocument)
 
 // In the window's ui.View callback:

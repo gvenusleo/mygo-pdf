@@ -2,9 +2,9 @@
 
 [English](../en/performance.md)
 
-## 当前实测结果
+## 性能基线
 
-测试使用当前查看器源码（`99231ad`）。环境为 Apple M3、macOS 27.2.1、Go 1.27.4、MyGo v0.10.0 和 PDFium chromium/8179。无窗口的 MyGo Tester 视口为 900 × 700 DIP，光栅缩放为 2 倍。每行报告 30 个独立进程的 P50/P95。时间单位为毫秒，进程峰值 RSS 单位为 MiB。
+测试使用查看器源码（`99231ad`）。环境为 Apple M3、macOS 27.2.1、Go 1.27.4、MyGo v0.10.0 和 PDFium chromium/8179。无窗口的 MyGo Tester 视口为 900 × 700 DIP，光栅缩放为 2 倍。每行报告 30 个独立进程的 P50/P95。时间单位为毫秒，进程峰值 RSS 单位为 MiB。
 
 | 文档 | 输入 | 完整首屏 | 渲染就绪 | 峰值 RSS |
 | --- | --- | --- | --- | --- |
@@ -33,4 +33,4 @@ go test -c -o /tmp/mygo-pdf-performance.test ./pdf
 go test -run '^$' -bench '^BenchmarkZoom10000Pages$' -benchmem -count=5 ./pdf
 ```
 
-测试文档可选 `ordinary`、`mixed`、`scan`、`long` 或 `long-mixed`。设置 `MYGO_PDF_MEASURE_SOURCE=reader` 可通过 `io.ReaderAt` 打开。设置 `MYGO_PDF_MEASURE=gesture` 可运行 12 步捏合和滚动测试，设置 `MYGO_PDF_MEASURE=native` 可单独测量 PDFium 的自定义打开和页数查询。测试日志中的时间单位为纳秒。每次冷打开使用新的进程，对比时使用相同的输入、硬件和工具链。[`TestViewerPerformance`](../../pdf/performance_test.go)
+测试文档可选 `ordinary`、`mixed`、`scan`、`long` 或 `long-mixed`。设置 `MYGO_PDF_MEASURE_SOURCE=reader` 可通过 `io.ReaderAt` 打开。设置 `MYGO_PDF_MEASURE=gesture` 可在每次捏合或滚动后等画面恢复清晰。设置 `MYGO_PDF_MEASURE=burst` 可按约 8 ms 间隔发送 12 次捏合输入，再等待最终画面恢复清晰。设置 `MYGO_PDF_MEASURE=native` 可单独测量 PDFium 的自定义打开和页数查询。测试日志中的时间单位为纳秒。每次冷打开使用新的进程，对比时使用相同的输入、硬件和工具链。[`TestViewerPerformance`](../../pdf/performance_test.go)

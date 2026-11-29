@@ -1,6 +1,7 @@
 package pdf
 
 import (
+	"cmp"
 	"image"
 	"math"
 	"slices"
@@ -27,7 +28,26 @@ func (v *Viewer) requestTiles(first, last int, all bool) []rasterKey {
 			requests = append(requests, key)
 		}
 	}
+	if v.zoomGesture.settled {
+		if len(requests) == 0 {
+			v.zoomGesture = zoomGesture{}
+		} else {
+			slices.SortStableFunc(requests, func(a, b rasterKey) int {
+				return cmp.Compare(v.tileDistanceFromZoomAnchor(a), v.tileDistanceFromZoomAnchor(b))
+			})
+		}
+	}
 	return requests
+}
+
+func (v *Viewer) tileDistanceFromZoomAnchor(key rasterKey) float64 {
+	page := v.layout.page(key.Page)
+	w, h := float64(page.W)/float64(key.Size.X), float64(page.H)/float64(key.Size.Y)
+	x := float64(v.scroll.X + v.zoomGesture.x - page.X)
+	y := float64(v.scroll.Y + v.zoomGesture.y - page.Y)
+	dx := max(0, float64(key.Tile.Min.X)*w-x, x-float64(key.Tile.Max.X)*w)
+	dy := max(0, float64(key.Tile.Min.Y)*h-y, y-float64(key.Tile.Max.Y)*h)
+	return dx*dx + dy*dy
 }
 
 func (v *Viewer) tileDistance(key rasterKey) int {
@@ -50,23 +70,41 @@ func (v *Viewer) removeTile(key rasterKey) {
 	delete(v.tiles, key)
 }
 
+func (v *Viewer) tileKeysForPage(page int) []rasterKey {
+	for first, key := range v.tileKeys {
+		if key.Page == page {
+			end := first + 1
+			for end < len(v.tileKeys) && v.tileKeys[end].Page == page {
+				end++
+			}
+			return v.tileKeys[first:end]
+		}
+	}
+	return nil
+}
+
 func (v *Viewer) trimTiles() {
 	for v.tileBytes > render.TileBudget {
-		var farthest rasterKey
-		maxDistance := 0
+		var evict rasterKey
+		bestDistance := -1
 		for key, entry := range v.tiles {
 			if entry.frame == nil || slices.Contains(v.tileKeys, key) {
 				continue
 			}
-			if distance := v.tileDistance(key); distance >= maxDistance {
-				maxDistance, farthest = distance, key
+			distance := v.tileDistance(key)
+			if bestDistance <= 0 && distance == 0 && v.tilePreviewNeeded(key) {
+				// Spend the budget on the only image covering a visible area last.
+				distance = -1
+			}
+			if evict.Tile.Empty() || distance > bestDistance {
+				bestDistance, evict = distance, key
 			}
 		}
-		if farthest.Tile.Empty() {
+		if evict.Tile.Empty() {
 			// visibleTiles bounds the total size of the visible keys.
 			return
 		}
-		v.removeTile(farthest)
+		v.removeTile(evict)
 	}
 }
 

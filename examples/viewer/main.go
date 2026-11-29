@@ -59,7 +59,11 @@ func (d *demo) start() {
 		Title: "MyGo PDF", Width: 1040, Height: 760, MinWidth: 720, MinHeight: 460,
 		Content: ui.View(d.view),
 	})
-	d.viewer = pdf.NewViewer(d.window, pdf.Options{OnLink: func(url string) { _ = mygo.Shell.OpenExternal(url) }})
+	viewer, err := pdf.NewViewer(d.window, pdf.Options{OnLink: func(url string) { _ = mygo.Shell.OpenExternal(url) }})
+	if err != nil {
+		log.Fatal(err)
+	}
+	d.viewer = viewer
 	d.window.OnClosed(d.cancel)
 	d.viewer.OnChange(d.changed)
 	d.viewer.SetFit(pdf.FitPage)

@@ -3,9 +3,11 @@ package pdf
 import (
 	"cmp"
 	"fmt"
+	"image"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
+	"github.com/gvenusleo/mygo-pdf/internal/render"
 )
 
 // View builds the scrollable viewer. Change layoutKey when the parent geometry changes.
@@ -46,6 +48,18 @@ func (v *Viewer) View(c *ui.Context, layoutKey any) {
 		}
 	})
 	first, last := v.visiblePages()
+	for page := range v.tilePreviews {
+		if page < first || page > last {
+			delete(v.tilePreviews, page)
+		}
+	}
+	if v.zoomGesture.active() {
+		if remaining := v.zoomGesture.until.Sub(c.Now()); remaining > 0 {
+			c.After(remaining)
+		} else {
+			v.zoomGesture.settled = true
+		}
+	}
 	previousFocus, hadFocus := v.focusedLink, scroll.FocusWithin()
 	v.focusedLink = semanticLinkKey{}
 	demand := v.requestVisible(first, last)
@@ -68,10 +82,10 @@ func (v *Viewer) contextMenu(m *ui.Menu, services ui.Services) {
 		v.copySelection(services)
 	}
 	m.Separator()
-	if m.Item(cmp.Or(labels.ZoomIn, "Zoom in")).Disabled(v.zoom >= 4).Chosen() {
+	if m.Item(cmp.Or(labels.ZoomIn, "Zoom in")).Disabled(v.zoom >= v.maxZoom()).Chosen() {
 		v.zoomCentered(v.zoom * 1.25)
 	}
-	if m.Item(cmp.Or(labels.ZoomOut, "Zoom out")).Disabled(v.zoom <= 0.5).Chosen() {
+	if m.Item(cmp.Or(labels.ZoomOut, "Zoom out")).Disabled(v.zoom <= v.minZoom()).Chosen() {
 		v.zoomCentered(v.zoom / 1.25)
 	}
 	if m.Item(cmp.Or(labels.FitWidth, "Fit width")).Disabled(v.zoom == 1 && v.fit == FitWidth).Chosen() {
@@ -121,10 +135,7 @@ func (v *Viewer) pageView(c *ui.Context, index int, demand pageRasterDemand) {
 		}
 	}
 	page.Children(func() {
-		if frame != nil && !v.tilesCoverViewport(index, r) {
-			v.previewImage(c, frame, r)
-		}
-		v.tileViews(c, index, r)
+		v.pageBitmaps(c, index, r, frame, demand)
 		if frame != nil {
 			v.findHighlight(c, index, r)
 			if data != nil {
@@ -133,6 +144,37 @@ func (v *Viewer) pageView(c *ui.Context, index int, demand pageRasterDemand) {
 			}
 		}
 	})
+}
+
+func (v *Viewer) pageBitmaps(c *ui.Context, page int, bounds ui.Rect, frame *pageFrame, demand pageRasterDemand) {
+	deferred := demand.preview.Scale != 0
+	current := v.tileKeysForPage(page)
+	if deferred {
+		current = nil
+	}
+	if !deferred && v.tilesCoverViewport(page, bounds) {
+		v.rememberTileGrid(page, current)
+		v.tileViews(c, page, bounds, current)
+		return
+	}
+	if len(v.tilePreviews[page]) > 0 {
+		full := v.layout.rasterKey(v.document, page, render.FullPageResolution(v.scale))
+		if !deferred && !demand.tileAll && !v.needsTiles(page, full) && frame != nil && frame.key == full {
+			delete(v.tilePreviews, page)
+		} else if v.drawTilePreview(c, page, bounds, frame, current) {
+			return
+		}
+	}
+	if frame != nil {
+		v.previewImage(c, frame, bounds)
+	}
+	v.tileViews(c, page, bounds, current)
+	for _, key := range current {
+		if v.tiles[key].frame != nil {
+			v.rememberTileGrid(page, current)
+			break
+		}
+	}
 }
 
 func (v *Viewer) previewImage(c *ui.Context, frame *pageFrame, bounds ui.Rect) {
@@ -149,36 +191,36 @@ func (v *Viewer) previewImage(c *ui.Context, frame *pageFrame, bounds ui.Rect) {
 }
 
 func (v *Viewer) tilesCoverViewport(page int, bounds ui.Rect) bool {
-	for _, key := range v.tileKeys {
-		if key.Page != page {
-			continue
-		}
-		visible := v.tileViewport(bounds, key.Size)
-		if visible.Empty() {
-			return false
-		}
-		missing := visible.Dx() * visible.Dy()
-		for _, tile := range v.tileKeys {
-			if tile.Page == page && v.tiles[tile].frame != nil {
-				covered := tile.Tile.Intersect(visible)
-				missing -= covered.Dx() * covered.Dy()
-			}
-		}
-		return missing == 0
-	}
-	return false
+	keys := v.tileKeysForPage(page)
+	return len(keys) > 0 && v.tileGridCoversViewport(bounds, keys[0].Size, keys)
 }
 
-func (v *Viewer) tileViews(c *ui.Context, page int, bounds ui.Rect) {
-	for _, key := range v.tileKeys {
+func (v *Viewer) tileGridCoversViewport(bounds ui.Rect, size image.Point, keys []rasterKey) bool {
+	visible := v.tileViewport(bounds, size)
+	if visible.Empty() {
+		return false
+	}
+	missing := int64(visible.Dx()) * int64(visible.Dy())
+	for _, key := range keys {
+		if v.tiles[key].frame != nil {
+			part := key.Tile.Intersect(visible)
+			missing -= int64(part.Dx()) * int64(part.Dy())
+		}
+	}
+	return missing == 0
+}
+
+func (v *Viewer) tileViews(c *ui.Context, page int, bounds ui.Rect, keys []rasterKey) {
+	for _, key := range keys {
 		if key.Page != page || v.tiles[key].frame == nil {
 			continue
 		}
 		x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
 		left, top := float32(key.Tile.Min.X)*x, float32(key.Tile.Min.Y)*y
 		width, height := float32(key.Tile.Max.X)*x-left, float32(key.Tile.Max.Y)*y-top
-		ui.Image(c.Key(key.Tile), v.tiles[key].frame.bitmap).Absolute().Left(left).Top(top).
-			Size(width, height).PassThrough().AccessHidden(true)
+		// Use the page's tile grid even when its aspect differs slightly from the raster grid.
+		ui.Image(c.Key(key), v.tiles[key].frame.bitmap).Absolute().Left(left).Top(top).
+			Size(width, height).Fit(ui.FillBox).PassThrough().AccessHidden(true)
 	}
 }
 

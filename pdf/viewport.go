@@ -1,11 +1,31 @@
 package pdf
 
 import (
+	"cmp"
 	"math"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/layout"
 )
+
+// Leave a little more than one 60 Hz input interval for the next gesture event.
+const zoomSettleDelay = 18 * time.Millisecond
+
+type zoomGesture struct {
+	until   time.Time
+	x, y    float32
+	settled bool
+}
+
+func (g zoomGesture) active() bool { return !g.until.IsZero() && !g.settled }
+
+func (v *Viewer) minZoom() float32 { return cmp.Or(v.options.MinZoom, defaultMinZoom) }
+func (v *Viewer) maxZoom() float32 { return cmp.Or(v.options.MaxZoom, defaultMaxZoom) }
+
+func (v *Viewer) clampZoom(zoom float32) float32 {
+	return max(v.minZoom(), min(v.maxZoom(), zoom))
+}
 
 type pageLayout struct{ layout.Layout }
 
@@ -63,10 +83,10 @@ func (v *Viewer) measure(width, height, gap float32) bool {
 	return changed
 }
 
-func (v *Viewer) setZoom(zoom, x, y float32) {
-	zoom = max(0.5, min(4, zoom))
+func (v *Viewer) setZoom(zoom, x, y float32) bool {
+	zoom = v.clampZoom(zoom)
 	if zoom == v.zoom || math.IsNaN(float64(zoom)) || len(v.pages) == 0 {
-		return
+		return false
 	}
 	anchor := v.layout.Anchor(v.scroll.Y + y)
 	index := max(0, anchor.Page)
@@ -77,6 +97,7 @@ func (v *Viewer) setZoom(zoom, x, y float32) {
 	page = v.layout.page(index)
 	v.scroll.X = max(0, min(page.X+fraction*page.W-x, v.layout.Width-v.width))
 	v.scroll.Y = max(0, min(v.layout.Offset(anchor)-y, v.layout.Height-v.height))
+	return true
 }
 
 func (v *Viewer) visiblePages() (first, last int) {

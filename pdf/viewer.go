@@ -57,6 +57,7 @@ type Viewer struct {
 	cacheSize          int
 	tiles              map[rasterKey]cachedPage
 	tileKeys           []rasterKey
+	tilePreviews       map[int][]rasterKey
 	tileBytes          int
 	lastScrollY        float32
 	scrollingUp        bool
@@ -72,6 +73,7 @@ type Viewer struct {
 	layoutKey     any
 	gap           float32
 	zoom          float32
+	zoomGesture   zoomGesture
 	measured      bool
 	waitingBounds bool
 	selection     textRange
@@ -131,6 +133,7 @@ func (v *Viewer) finishLoad(doc *document, plan loadPlan, frames []*pageFrame, e
 	v.lastScrollY = v.scroll.Y
 	v.scroll.X = min(v.scroll.X, max(0, v.layout.Width-v.width))
 	v.setRasterDemand(nil, -1, 0, nil)
+	v.zoomGesture = zoomGesture{}
 	v.interactionErr = nil
 	v.resetMetadata()
 	v.clearTiles()
@@ -174,6 +177,7 @@ func (v *Viewer) clearDocument() {
 	v.resetMetadata()
 	v.pendingNavigation, v.dimensionErrors, v.rotation = nil, nil, 0
 	v.layout, v.zoom = pageLayout{}, 1
+	v.zoomGesture = zoomGesture{}
 	v.navigation = pageNavigation{}
 	v.scroll.X, v.scroll.Y = 0, 0
 	v.lastScrollY, v.scrollingUp = 0, false

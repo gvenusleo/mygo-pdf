@@ -15,8 +15,8 @@ import (
 // Opt-in headless workload. Run each subtest in a fresh process to measure RSS.
 func TestViewerPerformance(t *testing.T) {
 	mode := os.Getenv("MYGO_PDF_MEASURE")
-	if mode != "open" && mode != "gesture" && mode != "native" {
-		t.Skip("set MYGO_PDF_MEASURE to open, gesture, or native")
+	if mode != "open" && mode != "gesture" && mode != "burst" && mode != "native" {
+		t.Skip("set MYGO_PDF_MEASURE to open, gesture, burst, or native")
 	}
 	for _, fixture := range []struct {
 		name string
@@ -79,6 +79,7 @@ func measureViewer(t *testing.T, data []byte, mode string) {
 	})
 	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
 	t.Logf("measure open first=%d viewport=%d sharp=%d", firstBitmap.Nanoseconds(), complete.Nanoseconds(), time.Since(start).Nanoseconds())
+	clock := time.Now()
 	if mode == "gesture" {
 		for step := range 12 {
 			start = time.Now()
@@ -93,9 +94,55 @@ func measureViewer(t *testing.T, data []byte, mode string) {
 				view.Pinch(450, 350, 0.8)
 			}
 			frame := time.Since(start)
-			await(t, updates, view, func() bool { return v.State().Render == RenderReady })
+			measureGestureFrames(t, updates, view, &clock, func() bool { return v.State().Render == RenderReady })
 			t.Logf("measure gesture frame=%d sharp=%d", frame.Nanoseconds(), time.Since(start).Nanoseconds())
 		}
+	}
+	if mode == "burst" {
+		var last time.Time
+		for step := range 12 {
+			if step > 0 {
+				measureGestureFrames(t, updates, view, &clock, func() bool { return time.Since(last) >= 8*time.Millisecond })
+			}
+			last = time.Now()
+			view.Pinch(630, 460, 1.12)
+			t.Logf("measure burst frame=%d", time.Since(last).Nanoseconds())
+		}
+		measureGestureFrames(t, updates, view, &clock, func() bool { return v.State().Render == RenderReady })
+		t.Logf("measure burst sharp=%d zoom=%g", time.Since(last).Nanoseconds(), v.zoom)
+	}
+}
+
+func measureGestureFrames(t *testing.T, updates <-chan func(), view *ui.Tester, clock *time.Time, done func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(10 * time.Second)
+	for {
+		now := time.Now()
+		view.Advance(now.Sub(*clock))
+		*clock = now
+		if done() {
+			return
+		}
+		select {
+		case update := <-updates:
+			update()
+			view.Frame()
+		case <-ticker.C:
+		case <-timeout:
+			t.Fatal("PDFium gesture results did not arrive")
+		}
+	}
+}
+
+func TestMeasureGestureFramesAdvancesClockBeforeEarlyReturn(t *testing.T) {
+	view := ui.NewTester(func(*ui.Context) {}, 20, 20)
+	before := view.Now()
+	clock := time.Now().Add(-23 * time.Millisecond)
+	measureGestureFrames(t, nil, view, &clock, func() bool { return true })
+	if elapsed := view.Now().Sub(before); elapsed < 23*time.Millisecond {
+		t.Fatalf("tester clock advanced by %v after a slow frame", elapsed)
 	}
 }
 

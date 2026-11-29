@@ -28,7 +28,10 @@ mise run dev
 在 MyGo 应用中导入 `github.com/gvenusleo/mygo-pdf/pdf`。在窗口的 UI 线程创建查看器并传入 PDF 字节，再在窗口的内容回调中调用 `View`。
 
 ```go
-viewer := pdf.NewViewer(window, pdf.Options{})
+viewer, err := pdf.NewViewer(window, pdf.Options{})
+if err != nil {
+    return err
+}
 viewer.LoadBytes(ctx, data, pdf.OpenDocument)
 
 // In the window's ui.View callback:

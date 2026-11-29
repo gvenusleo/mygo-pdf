@@ -11,6 +11,7 @@ func (v *Viewer) SetRotation(quarterTurns int) {
 	}
 	anchor, selected := v.centerAnchor(), v.selectedPage()
 	v.rotation = rotation
+	v.zoomGesture = zoomGesture{}
 	v.layout = fitLayout(v.layout.Geometry, v.viewport())
 	v.restoreCenter(anchor)
 	v.navigation = pageNavigation{selected, v.scroll.Y}

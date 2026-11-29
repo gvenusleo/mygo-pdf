@@ -1,7 +1,9 @@
 package pdf
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -46,12 +48,14 @@ const (
 
 // State is a snapshot of the viewer. Page is one-based, or zero when empty.
 // It reports the explicitly selected page until the vertical scroll offset changes,
-// then follows the viewport center.
+// then follows the viewport center. Zoom and its bounds are multipliers of the
+// current fit scale.
 type State struct {
 	RequestGeneration   uint64
 	DisplayedGeneration uint64
 	Page, PageCount     int
 	Zoom                float32
+	MinZoom, MaxZoom    float32
 	Fit                 Fit
 	Rotation            int
 	Find                FindState
@@ -60,8 +64,12 @@ type State struct {
 	Err                 error
 }
 
-// Options customizes platform integration and the built-in menu labels.
+// Options customizes zoom, platform integration and the built-in menu labels.
 type Options struct {
+	// MinZoom and MaxZoom bound the multiplier of the current fit scale.
+	// Zero selects 0.5 for MinZoom or 4 for MaxZoom. The range must include 1
+	// and stay between 2^-24 and 8.
+	MinZoom, MaxZoom float32
 	// LibraryPath optionally overrides the PDFium library with an absolute path.
 	LibraryPath string
 	// OnLink receives validated http, https and mailto URLs on the UI thread.
@@ -84,8 +92,12 @@ func ChineseLabels() Labels {
 }
 
 // NewViewer binds a viewer to a window, including display changes and closure.
-// Its public operations are called on the window's UI thread.
-func NewViewer(win *mygo.Window, options Options) *Viewer {
+// It returns an error for an invalid zoom range. Call it and the viewer's
+// public operations on the window's UI thread, except [Viewer.Done].
+func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
+	if err := options.resolveZoomRange(); err != nil {
+		return nil, err
+	}
 	v := newViewer(win.Update, func() (*engine, error) { return resourceEngine(options.LibraryPath) })
 	v.options = options
 	v.invalidate = win.Invalidate
@@ -104,7 +116,22 @@ func NewViewer(win *mygo.Window, options Options) *Viewer {
 		offClose()
 	}
 	update()
-	return v
+	return v, nil
+}
+
+const (
+	defaultMinZoom, defaultMaxZoom = 0.5, 4
+	minAllowedZoom, maxAllowedZoom = 1.0 / (1 << 24), 8
+)
+
+func (o *Options) resolveZoomRange() error {
+	o.MinZoom = cmp.Or(o.MinZoom, defaultMinZoom)
+	o.MaxZoom = cmp.Or(o.MaxZoom, defaultMaxZoom)
+	// Large multipliers make small scroll deltas disappear in MyGo's float32 offsets.
+	if !(o.MinZoom >= minAllowedZoom && o.MinZoom <= 1 && o.MaxZoom >= 1 && o.MaxZoom <= maxAllowedZoom) {
+		return fmt.Errorf("invalid zoom range [%g, %g]: expected bounds between 2^-24 and %d containing 1", o.MinZoom, o.MaxZoom, maxAllowedZoom)
+	}
+	return nil
 }
 
 // LoadBytes schedules a PDF. The caller hands over an immutable byte slice.
@@ -176,6 +203,7 @@ func (v *Viewer) stopLoad() {
 // State returns the current document, viewport, load and render status.
 func (v *Viewer) State() State {
 	s := State{RequestGeneration: v.loadID, DisplayedGeneration: v.document, PageCount: len(v.pages), Zoom: v.zoom, Fit: v.fit,
+		MinZoom: v.minZoom(), MaxZoom: v.maxZoom(),
 		Rotation: v.rotation, Find: v.findState, Loading: v.cancelLoad != nil, Err: v.loadErr}
 	if len(v.pages) == 0 {
 		return s
@@ -186,7 +214,8 @@ func (v *Viewer) State() State {
 	s.Page = v.currentPage() + 1
 	s.Render = RenderReady
 	first, last := v.visiblePages()
-	var demand pageRasterDemand
+	demand := pageRasterDemand{}
+	deferred := v.zoomGesture.active()
 	for i := first; i <= last; i++ {
 		entry := v.cache[i]
 		if s.Err == nil && len(v.metadata) > 0 {
@@ -208,15 +237,17 @@ func (v *Viewer) State() State {
 			s.Render = RenderPending
 		}
 	}
-	for _, key := range v.tileKeys {
-		if entry := v.tiles[key]; entry.err != nil {
-			s.Render = RenderFailed
-			if s.Err == nil {
-				s.Err = entry.err
+	if !deferred {
+		for _, key := range v.tileKeys {
+			if entry := v.tiles[key]; entry.err != nil {
+				s.Render = RenderFailed
+				if s.Err == nil {
+					s.Err = entry.err
+				}
 			}
 		}
 	}
-	if s.Render == RenderReady && v.visibleWorkPending() {
+	if s.Render == RenderReady && (deferred || v.visibleWorkPending()) {
 		s.Render = RenderRefining
 	}
 	return s
@@ -279,7 +310,8 @@ func (v *Viewer) GoToPage(page int) bool {
 	return true
 }
 
-// SetZoom sets the multiplier relative to the current fit mode, anchored at the viewport center.
+// SetZoom sets the multiplier relative to the current fit mode, anchored at the
+// viewport center and clamped to the viewer's zoom range.
 func (v *Viewer) SetZoom(zoom float32) {
 	if math.IsNaN(float64(zoom)) || len(v.pages) == 0 {
 		return
@@ -290,9 +322,10 @@ func (v *Viewer) SetZoom(zoom float32) {
 
 // SetFit changes the fit mode and restores its base scale.
 func (v *Viewer) SetFit(fit Fit) {
-	if v.closed || fit > FitPage || v.fit == fit && v.zoom == 1 {
+	if v.closed || fit > FitPage || v.fit == fit && v.zoom == 1 && !v.zoomGesture.active() {
 		return
 	}
+	v.zoomGesture = zoomGesture{}
 	anchor := v.anchor()
 	v.fit, v.zoom = fit, 1
 	v.layout = fitLayout(v.layout.Geometry, v.viewport())

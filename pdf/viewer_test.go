@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -424,7 +425,7 @@ func TestDirectionalPrefetchAndTileReuse(t *testing.T) {
 	v.setZoom(3.25, 0, 0)
 	v.requestVisible(first, last)
 	if slices.Contains(v.tileKeys, key) || v.tiles[key].frame != frame {
-		t.Fatal("the old raster should stay cached without being drawn at the new scale")
+		t.Fatal("expected the old raster to stay cached outside the current raster demand")
 	}
 	v.setZoom(3, 0, 0)
 	v.requestVisible(first, last)
@@ -460,6 +461,38 @@ func TestTileCoverageKeepsPreviewUntilViewportIsFilled(t *testing.T) {
 	v.tileKeys = v.tileKeys[:1]
 	if v.tilesCoverViewport(0, bounds) {
 		t.Fatal("an incomplete demand list must keep the page preview")
+	}
+}
+
+func TestAdjacentTilesFillTheirLayoutBoxes(t *testing.T) {
+	pixels := image.NewRGBA(image.Rect(0, 0, tileSide, tileSide))
+	draw.Draw(pixels, pixels.Bounds(), image.White, image.Point{}, draw.Src)
+	bitmap := ui.NewBitmap(pixels)
+	size := image.Pt(2*tileSide, 2*tileSide)
+	left := rasterKey{Size: size, Tile: pixels.Bounds()}
+	right := rasterKey{Size: size, Tile: pixels.Bounds().Add(image.Pt(tileSide, 0))}
+	v := Viewer{tileKeys: []rasterKey{left, right}, tiles: map[rasterKey]cachedPage{
+		left:  {frame: &pageFrame{key: left, bitmap: bitmap}},
+		right: {frame: &pageFrame{key: right, bitmap: bitmap}},
+	}}
+	// At 2x, a centered aspect-fit image leaves a device pixel between
+	// these tiles when their destination aspect ratio is slightly different.
+	bounds := ui.Rect{X: 10.140625, Y: 8, W: 500, H: 499.55}
+	view := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGBA(0, 0, 0, 1)).Children(func() {
+			ui.Box(c).Absolute().Left(bounds.X).Top(bounds.Y).Size(bounds.W, bounds.H).Clip().Children(func() {
+				v.tileViews(c, 0, bounds, v.tileKeys)
+			})
+		})
+	}, 610, 330)
+	view.SetScale(2)
+	view.Frame()
+	img := view.Image()
+	seam := int(2*bounds.X + bounds.W)
+	for x := seam - 1; x <= seam+1; x++ {
+		if got := img.RGBAAt(x, 100); got != (color.RGBA{255, 255, 255, 255}) {
+			t.Fatalf("expected white tile coverage at device x=%d: %v", x, got)
+		}
 	}
 }
 

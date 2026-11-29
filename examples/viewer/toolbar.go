@@ -65,11 +65,11 @@ func (d *demo) zoomControls(c *ui.Context) {
 	t := c.Theme()
 	ui.Row(c).AlignItems(ui.Center).Radius(t.Radius).Border(1, t.Border).Children(func() {
 		toolbarButton(c.Key("zoom out"), "Zoom out", minusIcon).Height(controlSize - 2).
-			Disabled(s.Page == 0 || s.Zoom <= 0.5).OnClick(func() { d.viewer.SetZoom(s.Zoom / 1.25) })
+			Disabled(s.Page == 0 || s.Zoom <= s.MinZoom).OnClick(func() { d.viewer.SetZoom(s.Zoom / 1.25) })
 		ui.Textf(c, "%d%%", int(math.Round(float64(s.Zoom)*100))).Width(39).
 			TextAlign(ui.Center).SingleLine()
 		toolbarButton(c.Key("zoom in"), "Zoom in", plusIcon).Height(controlSize - 2).
-			Disabled(s.Page == 0 || s.Zoom >= 4).OnClick(func() { d.viewer.SetZoom(s.Zoom * 1.25) })
+			Disabled(s.Page == 0 || s.Zoom >= s.MaxZoom).OnClick(func() { d.viewer.SetZoom(s.Zoom * 1.25) })
 	})
 }
 

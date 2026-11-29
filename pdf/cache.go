@@ -18,6 +18,7 @@ type cachedPage struct {
 func (v *Viewer) clearTiles() {
 	clear(v.tiles)
 	v.tileKeys = nil
+	clear(v.tilePreviews)
 	v.tileBytes = 0
 }
 

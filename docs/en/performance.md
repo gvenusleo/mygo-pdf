@@ -2,9 +2,9 @@
 
 [简体中文](../zh-CN/performance.md)
 
-## Current measurements
+## Baseline measurements
 
-Measured on the current viewer source (`99231ad`) on Apple M3 with macOS 27.2.1, Go 1.27.4, MyGo v0.10.0 and PDFium chromium/8179. The headless MyGo Tester viewport is 900 × 700 DIP at 2× raster scale. Each row reports P50/P95 from 30 fresh processes. Times are in milliseconds and peak process RSS is in MiB.
+Measured on viewer source (`99231ad`) on Apple M3 with macOS 27.2.1, Go 1.27.4, MyGo v0.10.0 and PDFium chromium/8179. The headless MyGo Tester viewport is 900 × 700 DIP at 2× raster scale. Each row reports P50/P95 from 30 fresh processes. Times are in milliseconds and peak process RSS is in MiB.
 
 | Document | Input | Complete viewport | Render ready | Peak RSS |
 | --- | --- | --- | --- | --- |
@@ -33,4 +33,4 @@ go test -c -o /tmp/mygo-pdf-performance.test ./pdf
 go test -run '^$' -bench '^BenchmarkZoom10000Pages$' -benchmem -count=5 ./pdf
 ```
 
-Choose `ordinary`, `mixed`, `scan`, `long` or `long-mixed` in the test filter. Set `MYGO_PDF_MEASURE_SOURCE=reader` for `io.ReaderAt`. Set `MYGO_PDF_MEASURE=gesture` for the 12-step pinch and scroll workload or `MYGO_PDF_MEASURE=native` to time PDFium's custom open and page count. Timings in the test log are in nanoseconds. Repeat cold opens in fresh processes and use the same inputs, hardware and toolchain when comparing results. [`TestViewerPerformance`](../../pdf/performance_test.go)
+Choose `ordinary`, `mixed`, `scan`, `long` or `long-mixed` in the test filter. Set `MYGO_PDF_MEASURE_SOURCE=reader` for `io.ReaderAt`. Set `MYGO_PDF_MEASURE=gesture` to wait for sharp content after each pinch or scroll, `MYGO_PDF_MEASURE=burst` to send 12 successive pinch events about 8 ms apart and wait for the final sharp frame, or `MYGO_PDF_MEASURE=native` to time PDFium's custom open and page count. Timings in the test log are in nanoseconds. Repeat cold opens in fresh processes and use the same inputs, hardware and toolchain when comparing results. [`TestViewerPerformance`](../../pdf/performance_test.go)

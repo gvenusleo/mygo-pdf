@@ -14,9 +14,18 @@ func (l pageLayout) rasterKey(document uint64, page int, resolution render.PageR
 type pageRasterDemand struct {
 	budget  int
 	tileAll bool
+	preview pageLayout
 }
 
 func (v *Viewer) pageRasterDemand(first, last int) pageRasterDemand {
+	budget := render.VisibleBitmapBudget / (last - first + 1)
+	if v.zoomGesture.active() {
+		// Separate preview dimensions from the live zoom so a missing page
+		// can finish rendering while successive gesture events arrive.
+		vp := v.viewport()
+		vp.Zoom = 1
+		return pageRasterDemand{budget: budget, preview: fitLayout(v.layout.Geometry, vp)}
+	}
 	resolution := render.FullPageResolution(v.scale)
 	var fullBytes int
 	for i := first; i <= last; i++ {
@@ -24,11 +33,13 @@ func (v *Viewer) pageRasterDemand(first, last int) pageRasterDemand {
 		size := resolution.Size(rect.W, rect.H)
 		fullBytes += size.X * size.Y * 4
 	}
-	budget := render.VisibleBitmapBudget
-	return pageRasterDemand{budget: budget / (last - first + 1), tileAll: fullBytes > budget}
+	return pageRasterDemand{budget: budget, tileAll: fullBytes > render.VisibleBitmapBudget}
 }
 
 func (v *Viewer) visiblePageRaster(page int, demand pageRasterDemand) rasterKey {
+	if demand.preview.Scale != 0 {
+		return demand.preview.rasterKey(v.document, page, render.FallbackResolution(1, demand.budget))
+	}
 	key := v.layout.rasterKey(v.document, page, render.FullPageResolution(v.scale))
 	if !demand.tileAll && !v.needsTiles(page, key) {
 		return key
@@ -63,18 +74,19 @@ func (v *Viewer) requestVisible(first, last int) pageRasterDemand {
 		if !v.layout.Geometry.Exact(i) {
 			continue
 		}
-		key := v.visiblePageRaster(i, demand)
 		if v.cache[i].frame == nil {
-			requests = v.requestPage(requests, key)
-		} else {
-			refinements = v.requestPage(refinements, key)
+			requests = v.requestPage(requests, v.visiblePageRaster(i, demand))
+		} else if demand.preview.Scale == 0 {
+			refinements = v.requestPage(refinements, v.visiblePageRaster(i, demand))
 		}
 	}
 	missing := len(requests)
-	requests = append(requests, v.requestTiles(first, last, demand.tileAll)...)
-	requests = append(requests, refinements...)
-	if next >= 0 && next < len(v.pages) && v.layout.Geometry.Exact(next) && v.cache[next].frame == nil {
-		requests = v.requestPage(requests, v.layout.rasterKey(v.document, next, render.PreviewResolution(v.zoom)))
+	if demand.preview.Scale == 0 {
+		requests = append(requests, v.requestTiles(first, last, demand.tileAll)...)
+		requests = append(requests, refinements...)
+		if next >= 0 && next < len(v.pages) && v.layout.Geometry.Exact(next) && v.cache[next].frame == nil {
+			requests = v.requestPage(requests, v.layout.rasterKey(v.document, next, render.PreviewResolution(v.zoom)))
+		}
 	}
 	v.setRasterDemand(requests, next, missing, v.metadataRequests(first, last))
 	return demand
