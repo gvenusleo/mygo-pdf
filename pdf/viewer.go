@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 )
@@ -63,28 +64,93 @@ type Viewer struct {
 	scrollingUp        bool
 	scale              float64
 
-	scroll        ui.ScrollState
+	scrollState   *ui.ScrollState
+	scrollX       float32
+	scrollY       float32
+	scrollPending bool
+	lastShownX    float32
+	lastShownY    float32
+	hasShown      bool
+	contentW      *ui.Signal[float32]
+	contentH      *ui.Signal[float32]
+	ctx           *ui.Context
+	scrollEl      ui.Element
+	contentEl     ui.Element
+	mounted       bool
+	mountID       uint64
+	placing       bool
+	pageNodes     map[pageNodeKey]*pageNode
+	placePass     int
+	tileRev       uint64
+	currentDemand pageRasterDemand
+	cancelZoom    func()
 	navigation    pageNavigation
 	layout        pageLayout
 	width         float32
 	height        float32
-	windowWidth   float32
-	windowHeight  float32
-	layoutKey     any
 	gap           float32
 	zoom          float32
 	zoomGesture   zoomGesture
 	measured      bool
-	waitingBounds bool
 	selection     textRange
 	pointer       pointerDrag
 	hasSelection  bool
 }
 
+type pageNodeKey struct {
+	document uint64
+	page     int
+}
+
+type pageNode struct {
+	el         ui.Element
+	cursor     *ui.Signal[s.CursorShape]
+	errEl      ui.Element
+	errText    string
+	textEl     ui.Element
+	text       string
+	links      map[int]*linkNode
+	pass       int
+	painted    pagePaintState
+	hasPainted bool
+}
+
+type pagePaintState struct {
+	doc      uint64
+	frame    *pageFrame
+	data     *geometry
+	rotation int
+	w, h     float32
+	deferred bool
+	tileAll  bool
+	scale    float64
+	hasTiles bool
+	tileRev  uint64
+	pageX    float32
+	pageY    float32
+	scrollX  float32
+	scrollY  float32
+	viewW    float32
+	viewH    float32
+	match    *pdfium.Match
+	hasSel   bool
+	selFirst textPoint
+	selLast  textPoint
+}
+
+type linkNode struct {
+	el    ui.Element
+	label string
+	pass  int
+}
+
 func newViewer(publish func(func()), getEngine func() (*engine, error)) *Viewer {
 	v := &Viewer{
 		publish: publish, zoom: 1, width: 640, scale: 1,
-		cache: make(map[int]cachedPage), tiles: make(map[rasterKey]cachedPage),
+		scrollState: ui.NewScrollState(),
+		contentW:    ui.NewSignal[float32](0).OwnedWrite(),
+		contentH:    ui.NewSignal[float32](0).OwnedWrite(),
+		cache:       make(map[int]cachedPage), tiles: make(map[rasterKey]cachedPage),
 		worker: &worker{
 			wake: make(chan struct{}, 1), stop: make(chan struct{}),
 			done: make(chan struct{}), getEngine: getEngine,
@@ -92,6 +158,18 @@ func newViewer(publish func(func()), getEngine func() (*engine, error)) *Viewer 
 	}
 	go v.run()
 	return v
+}
+
+func (v *Viewer) ensureViewState() {
+	if v.scrollState == nil {
+		v.scrollState = ui.NewScrollState()
+	}
+	if v.contentW == nil {
+		v.contentW = ui.NewSignal[float32](v.layout.Width).OwnedWrite()
+	}
+	if v.contentH == nil {
+		v.contentH = ui.NewSignal[float32](v.layout.Height).OwnedWrite()
+	}
 }
 
 func (v *Viewer) setScale(scale float64) bool {
@@ -122,18 +200,19 @@ func (v *Viewer) finishLoad(doc *document, plan loadPlan, frames []*pageFrame, e
 	v.pendingNavigation, v.dimensionErrors = nil, nil
 	v.worker.startDimensions(plan, v.docContext)
 	v.hasSelection, v.pointer = false, pointerDrag{}
-	v.layout, v.scroll.Y = plan.layout, plan.y
+	v.layout = plan.layout
+	scrollX := min(v.scrollX, max(0, v.layout.Width-v.width))
+	v.setScroll(scrollX, plan.y)
 	v.navigation = pageNavigation{}
 	if page = min(page, len(v.pages)); page > 0 {
 		first, last := v.visiblePages()
 		if page-1 >= first && page-1 <= last {
-			v.navigation = pageNavigation{page: page, y: v.scroll.Y}
+			v.navigation = pageNavigation{page: page, y: v.scrollY}
 		}
 	}
-	v.lastScrollY = v.scroll.Y
-	v.scroll.X = min(v.scroll.X, max(0, v.layout.Width-v.width))
+	v.lastScrollY = v.scrollY
 	v.setRasterDemand(nil, -1, 0, nil)
-	v.zoomGesture = zoomGesture{}
+	v.stopZoomGesture()
 	v.interactionErr = nil
 	v.resetMetadata()
 	v.clearTiles()
@@ -147,6 +226,7 @@ func (v *Viewer) finishLoad(doc *document, plan loadPlan, frames []*pageFrame, e
 	for _, frame := range frames {
 		v.cachePage(frame)
 	}
+	v.syncView()
 	v.notify()
 	return true
 }
@@ -177,9 +257,9 @@ func (v *Viewer) clearDocument() {
 	v.resetMetadata()
 	v.pendingNavigation, v.dimensionErrors, v.rotation = nil, nil, 0
 	v.layout, v.zoom = pageLayout{}, 1
-	v.zoomGesture = zoomGesture{}
+	v.stopZoomGesture()
 	v.navigation = pageNavigation{}
-	v.scroll.X, v.scroll.Y = 0, 0
+	v.setScroll(0, 0)
 	v.lastScrollY, v.scrollingUp = 0, false
 	v.hasSelection, v.pointer = false, pointerDrag{}
 	clear(v.cache)
@@ -195,6 +275,8 @@ func (v *Viewer) Close() {
 		v.closed = true
 		v.stopLoad()
 		v.clearDocument()
+		v.syncView()
+		v.stopZoomGesture()
 		clear(v.subscribers)
 		if v.unbind != nil {
 			v.unbind()

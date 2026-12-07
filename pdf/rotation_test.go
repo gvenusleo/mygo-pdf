@@ -29,9 +29,9 @@ func TestRotatedSelectionUsesCanonicalTextAndLinks(t *testing.T) {
 	}
 	x1, y1 := point(data.Chars[0])
 	x2, y2 := point(data.Chars[4])
-	view.Press(x1, y1)
-	view.Move(x2, y2)
-	view.Release(x2, y2)
+	view.Press(ui.Point{X: x1, Y: y1}, 0)
+	view.MoveTo(ui.Point{X: x2, Y: y2})
+	view.Release(ui.Point{X: x2, Y: y2})
 	var copied string
 	v.worker.submitCopy(copyJob{ctx: v.docContext, document: v.document, selected: v.selection, apply: func(s string) { copied = s }})
 	await(t, updates, view, func() bool { return copied != "" })
@@ -40,7 +40,8 @@ func TestRotatedSelectionUsesCanonicalTextAndLinks(t *testing.T) {
 	}
 	for _, link := range data.Links {
 		if link.URL != "" {
-			view.ClickAt(point(link.Bounds))
+			lx, ly := point(link.Bounds)
+			view.ClickAt(ui.Point{X: lx, Y: ly})
 			break
 		}
 	}

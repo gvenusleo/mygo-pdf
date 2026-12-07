@@ -103,7 +103,7 @@ func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
 	v.invalidate = win.Invalidate
 	update := func() {
 		if v.setScale(mygo.Screen.DisplayMatching(win.Bounds()).ScaleFactor) {
-			win.Invalidate()
+			v.redraw()
 		}
 	}
 	offDisplay := mygo.Screen.OnDisplaysChanged(update)
@@ -325,17 +325,29 @@ func (v *Viewer) SetFit(fit Fit) {
 	if v.closed || fit > FitPage || v.fit == fit && v.zoom == 1 && !v.zoomGesture.active() {
 		return
 	}
-	v.zoomGesture = zoomGesture{}
+	v.stopZoomGesture()
 	anchor := v.anchor()
 	v.fit, v.zoom = fit, 1
 	v.layout = fitLayout(v.layout.Geometry, v.viewport())
-	v.scroll.Y = min(v.layout.Offset(anchor), max(0, v.layout.Height-v.height))
-	v.scroll.X = min(v.scroll.X, max(0, v.layout.Width-v.width))
+	v.setScroll(min(v.scrollX, max(0, v.layout.Width-v.width)), min(v.layout.Offset(anchor), max(0, v.layout.Height-v.height)))
 	v.redraw()
 }
 
+func (v *Viewer) syncView() {
+	if v.contentW != nil {
+		v.contentW.Set(v.layout.Width)
+	}
+	if v.contentH != nil {
+		v.contentH.Set(v.layout.Height)
+	}
+	if v.mounted && !v.placing && v.contentEl.Valid() {
+		v.contentEl.Relayout()
+	}
+}
+
 func (v *Viewer) redraw() {
-	if v.invalidate != nil {
+	v.syncView()
+	if !v.placing && v.invalidate != nil {
 		v.invalidate()
 	}
 	v.notify()
@@ -345,7 +357,7 @@ func (v *Viewer) currentPage() int {
 	if page := v.selectedPage(); page > 0 {
 		return page - 1
 	}
-	y := v.scroll.Y + v.height/2
+	y := v.scrollY + v.height/2
 	page := v.layout.FirstPage(y)
 	if page > 0 && float64(y) < v.layout.Top(page) {
 		if float64(y)-v.layout.Bottom(page-1) <= v.layout.Top(page)-float64(y) {

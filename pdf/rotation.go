@@ -11,12 +11,12 @@ func (v *Viewer) SetRotation(quarterTurns int) {
 	}
 	anchor, selected := v.centerAnchor(), v.selectedPage()
 	v.rotation = rotation
-	v.zoomGesture = zoomGesture{}
+	v.stopZoomGesture()
 	v.layout = fitLayout(v.layout.Geometry, v.viewport())
 	v.restoreCenter(anchor)
-	v.navigation = pageNavigation{selected, v.scroll.Y}
+	v.navigation = pageNavigation{selected, v.scrollY}
 	if nav := v.pendingNavigation; nav != nil {
-		nav.x, nav.y = v.scroll.X, v.scroll.Y
+		nav.x, nav.y = v.scrollX, v.scrollY
 	}
 	v.pointer = pointerDrag{}
 	v.clearTiles()

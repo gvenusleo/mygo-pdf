@@ -3,7 +3,9 @@ package pdf
 import (
 	"math"
 	"slices"
+	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 )
@@ -19,54 +21,87 @@ type pointerDrag struct {
 func (v *Viewer) zoomCentered(zoom float32) { v.zoomImmediately(zoom, v.width/2, v.height/2) }
 
 func (v *Viewer) zoomImmediately(zoom, x, y float32) {
-	if v.setZoom(zoom, x, y) || v.zoomGesture.active() {
+	changed := v.setZoom(zoom, x, y)
+	wasActive := v.zoomGesture.active()
+	v.stopZoomGesture()
+	if changed || wasActive {
 		v.zoomGesture = zoomGesture{x: x, y: y, settled: true}
 	}
 }
 
-func (v *Viewer) viewportInput(services ui.Services) func(ui.InputEvent) bool {
-	return func(ev ui.InputEvent) bool {
-		switch ev.Kind {
-		case ui.InputZoom:
-			return v.pinch(ev, ev.X, ev.Y)
-		case ui.InputScroll:
-			if v.pendingNavigation != nil && (ev.DX != 0 || ev.DY != 0) {
-				v.pendingNavigation = nil
+func (v *Viewer) stopZoomGesture() {
+	if v.cancelZoom != nil {
+		v.cancelZoom()
+		v.cancelZoom = nil
+	}
+	v.zoomGesture = zoomGesture{}
+}
+
+func (v *Viewer) onPinch(p ui.Pinch) {
+	if len(v.pages) == 0 || p.Scale <= 0 {
+		return
+	}
+	now := time.Now()
+	if c := ui.Current(); c != nil {
+		now = c.Now()
+	}
+	v.zoomContinuously(v.zoom*p.Scale, p.X, p.Y, now)
+	v.redraw()
+}
+
+func (v *Viewer) onScroll(ev ui.ScrollEvent) bool {
+	if v.pendingNavigation != nil && (ev.DX != 0 || ev.DY != 0) {
+		v.pendingNavigation = nil
+	}
+	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.DY != 0 {
+		zoom := v.zoom * float32(math.Exp(-float64(ev.DY)/160))
+		if ev.Precise {
+			now := time.Now()
+			if c := ui.Current(); c != nil {
+				now = c.Now()
 			}
-			if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.DY != 0 {
-				zoom := v.zoom * float32(math.Exp(-float64(ev.DY)/160))
-				if ev.Precise {
-					v.zoomContinuously(ev, zoom, ev.X, ev.Y)
-				} else {
-					v.zoomImmediately(zoom, ev.X, ev.Y)
-				}
-				return true
-			}
+			v.zoomContinuously(zoom, ev.X, ev.Y, now)
+		} else {
+			v.zoomImmediately(zoom, ev.X, ev.Y)
 		}
-		return v.keyInput(ev, services)
-	}
-}
-
-func (v *Viewer) pinch(ev ui.InputEvent, x, y float32) bool {
-	if ev.Scale <= 0 {
-		return false
-	}
-	v.zoomContinuously(ev, v.zoom*ev.Scale, x, y)
-	return true
-}
-
-func (v *Viewer) zoomContinuously(ev ui.InputEvent, zoom, x, y float32) {
-	if v.setZoom(zoom, x, y) {
-		v.zoomGesture = zoomGesture{until: ev.Time.Add(zoomSettleDelay), x: x, y: y}
-	}
-}
-
-func (v *Viewer) keyInput(ev ui.InputEvent, services ui.Services) bool {
-	if ev.Kind == ui.InputCommand && ev.Text == "copy" || ev.Kind == ui.InputKeyDown && ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&^(ui.Cmd|ui.Ctrl) == 0 && ev.Key == ui.KeyC {
-		v.copySelection(services)
+		v.redraw()
 		return true
 	}
-	if ev.Kind != ui.InputKeyDown || ev.Mods&^(ui.Cmd|ui.Ctrl|ui.Shift) != 0 {
+	v.scrollPending = false
+	return false
+}
+
+func (v *Viewer) zoomContinuously(zoom, x, y float32, now time.Time) {
+	if v.setZoom(zoom, x, y) {
+		v.zoomGesture = zoomGesture{until: now.Add(zoomSettleDelay), x: x, y: y}
+		v.scheduleZoomSettle()
+	}
+}
+
+func (v *Viewer) scheduleZoomSettle() {
+	if v.cancelZoom != nil {
+		v.cancelZoom()
+		v.cancelZoom = nil
+	}
+	if v.ctx == nil || !v.zoomGesture.active() {
+		return
+	}
+	remaining := max(0, v.zoomGesture.until.Sub(v.ctx.Now()))
+	v.cancelZoom = v.ctx.After(remaining, func() {
+		v.cancelZoom = nil
+		if v.zoomGesture.active() && !v.zoomGesture.until.After(v.ctx.Now()) {
+			v.zoomGesture.settled = true
+			v.redraw()
+		}
+	})
+}
+
+func (v *Viewer) onKey(ev ui.KeyEvent) bool {
+	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&^(ui.Cmd|ui.Ctrl) == 0 && ev.Key == ui.KeyC {
+		v.copySelection(ui.Current())
+		return true
+	}
+	if ev.Mods&^(ui.Cmd|ui.Ctrl|ui.Shift) != 0 {
 		return false
 	}
 	switch ev.Key {
@@ -79,65 +114,94 @@ func (v *Viewer) keyInput(ev ui.InputEvent, services ui.Services) bool {
 	default:
 		return false
 	}
+	v.redraw()
 	return true
 }
 
-func (v *Viewer) copySelection(services ui.Services) {
-	if v.hasSelection {
-		v.worker.submitCopy(copyJob{ctx: v.docContext, document: v.document, selected: v.selection, apply: services.WriteClipboard})
+func (v *Viewer) copySelection(c *ui.Context) {
+	if v.hasSelection && c != nil {
+		v.worker.submitCopy(copyJob{ctx: v.docContext, document: v.document, selected: v.selection, apply: c.WriteClipboard})
 	}
 }
 
-func (v *Viewer) pageInput(document uint64, page int, data *geometry, bounds ui.Rect) func(ui.InputEvent) bool {
-	return func(ev ui.InputEvent) bool {
-		if document != v.document {
-			return false
+func (v *Viewer) onPagePointer(doc uint64, page int, ev ui.PointerEvent) {
+	if doc != v.document {
+		return
+	}
+	data := v.metadata[page].data
+	if data == nil || v.cache[page].frame == nil {
+		return
+	}
+	bounds := v.layout.page(page)
+	switch ev.Kind {
+	case ui.PointerPress:
+		if ev.Button != 0 {
+			return
 		}
-		switch ev.Kind {
-		case ui.InputZoom:
-			return v.pinch(ev, bounds.X+ev.X-v.scroll.X, bounds.Y+ev.Y-v.scroll.Y)
-		case ui.InputPointerDown:
-			if ev.Button != 0 {
-				return false
-			}
-			v.hasSelection = false
-			point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
-			index := characterAt(data, point.X, point.Y, false)
-			v.pointer = pointerDrag{down: true, x: ev.X, y: ev.Y, start: textPoint{Page: page, Index: index}, link: linkAt(data, point.X, point.Y)}
-			return true
-		case ui.InputPointerMove:
-			if v.pointer.down && ev.Button == 0 {
-				v.extendSelection(ev, bounds)
-				return true
-			}
-		case ui.InputPointerUp:
-			if !v.pointer.down || ev.Button != 0 {
-				return false
-			}
-			if !ev.Canceled {
-				v.extendSelection(ev, bounds)
-				point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
-				if link := v.pointer.link; !v.pointer.moved && link >= 0 && link == linkAt(data, point.X, point.Y) {
-					v.openLink(data.Links[link])
-				}
-			}
+		v.hasSelection = false
+		point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
+		index := characterAt(data, point.X, point.Y, false)
+		v.pointer = pointerDrag{down: true, x: ev.X, y: ev.Y, start: textPoint{Page: page, Index: index}, link: linkAt(data, point.X, point.Y)}
+		v.redraw()
+	case ui.PointerMove:
+		if v.pointer.down && ev.Button == 0 {
+			v.extendSelection(ev.X, ev.Y, bounds)
+			v.redraw()
+		}
+	case ui.PointerRelease:
+		if !v.pointer.down || ev.Button != 0 {
+			return
+		}
+		v.extendSelection(ev.X, ev.Y, bounds)
+		point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
+		if link := v.pointer.link; !v.pointer.moved && link >= 0 && link == linkAt(data, point.X, point.Y) {
+			v.openLink(data.Links[link])
+		}
+		v.pointer = pointerDrag{}
+		v.redraw()
+	case ui.PointerCancel:
+		if v.pointer.down {
 			v.pointer = pointerDrag{}
-			return true
+			v.redraw()
 		}
-		return false
 	}
 }
 
-func (v *Viewer) extendSelection(ev ui.InputEvent, bounds ui.Rect) {
+func (v *Viewer) updatePageCursor(doc uint64, page int, cursor *ui.Signal[s.CursorShape], x, y float32) {
+	if doc != v.document || cursor == nil {
+		return
+	}
+	data := v.metadata[page].data
+	if data == nil || v.cache[page].frame == nil {
+		cursor.Set(0)
+		return
+	}
+	r := v.layout.page(page)
+	if r.W <= 0 || r.H <= 0 {
+		cursor.Set(0)
+		return
+	}
+	point := rotatedPoint(pdfium.Point{X: x / r.W, Y: y / r.H}, -v.rotation)
+	switch {
+	case linkAt(data, point.X, point.Y) >= 0:
+		cursor.Set(s.CursorPointer)
+	case characterAt(data, point.X, point.Y, false) >= 0:
+		cursor.Set(s.CursorText)
+	default:
+		cursor.Set(0)
+	}
+}
+
+func (v *Viewer) extendSelection(xPos, yPos float32, bounds ui.Rect) {
 	drag := &v.pointer
-	if !drag.moved && math.Hypot(float64(ev.X-drag.x), float64(ev.Y-drag.y)) < 3 {
+	if !drag.moved && math.Hypot(float64(xPos-drag.x), float64(yPos-drag.y)) < 3 {
 		return
 	}
 	drag.moved = true
 	if drag.start.Index < 0 {
 		return
 	}
-	x, y := bounds.X+ev.X, bounds.Y+ev.Y
+	x, y := bounds.X+xPos, bounds.Y+yPos
 	page := v.layout.FirstPage(y)
 	data := v.metadata[page].data
 	if data == nil {
@@ -174,10 +238,10 @@ func (v *Viewer) goToDestination(index int, dest pdfium.Destination) {
 	if dest.Mode == pdfium.DestinationXYZ && (!dest.HasX || !dest.HasY) {
 		current := v.layout.page(v.currentPage())
 		if !dest.HasX {
-			position.X = max(0, min(1, (v.scroll.X-current.X)/current.W))
+			position.X = max(0, min(1, (v.scrollX-current.X)/current.W))
 		}
 		if !dest.HasY {
-			position.Y = max(0, min(1, (v.scroll.Y-current.Y)/current.H))
+			position.Y = max(0, min(1, (v.scrollY-current.Y)/current.H))
 		}
 	}
 	vp := v.viewport()
@@ -210,7 +274,7 @@ func (v *Viewer) goToDestination(index int, dest pdfium.Destination) {
 			position.Y = area.Y
 		}
 	}
-	v.zoomGesture = zoomGesture{}
+	v.stopZoomGesture()
 	v.zoom = v.clampZoom(float32(scale / baseScale))
 	vp.Zoom = v.zoom
 	v.layout = fitLayout(v.layout.Geometry, vp)
@@ -228,7 +292,7 @@ func (v *Viewer) goToDestination(index int, dest pdfium.Destination) {
 	if y >= page.Y+page.H || y+v.height <= page.Y {
 		y = page.Y
 	}
-	v.scroll.X = max(0, min(x, v.layout.Width-v.width))
+	v.setScroll(max(0, min(x, v.layout.Width-v.width)), v.scrollY)
 	v.navigateTo(index+1, y)
 }
 

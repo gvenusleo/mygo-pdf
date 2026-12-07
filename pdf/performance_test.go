@@ -43,7 +43,7 @@ func measureViewer(t *testing.T, data []byte, mode string) {
 	updates := make(chan func(), 12)
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 	t.Cleanup(func() { v.Close(); <-v.Done() })
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 900, 700)
+	view := ui.NewTester(func() { v.View() }, 900, 700)
 	view.Frame()
 	v.setScale(2)
 	reader := &measuredReader{Reader: bytes.NewReader(data)}
@@ -85,13 +85,13 @@ func measureViewer(t *testing.T, data []byte, mode string) {
 			start = time.Now()
 			switch step % 4 {
 			case 0:
-				view.Pinch(450, 350, 1.25)
+				view.Pinch(ui.Point{X: 450, Y: 350}, 1.25)
 			case 1:
-				view.Scroll(450, 350, 64, 120)
+				view.Scroll(ui.Point{X: 450, Y: 350}, 64, 120)
 			case 2:
-				view.Scroll(450, 350, -64, -120)
+				view.Scroll(ui.Point{X: 450, Y: 350}, -64, -120)
 			case 3:
-				view.Pinch(450, 350, 0.8)
+				view.Pinch(ui.Point{X: 450, Y: 350}, 0.8)
 			}
 			frame := time.Since(start)
 			measureGestureFrames(t, updates, view, &clock, func() bool { return v.State().Render == RenderReady })
@@ -105,7 +105,7 @@ func measureViewer(t *testing.T, data []byte, mode string) {
 				measureGestureFrames(t, updates, view, &clock, func() bool { return time.Since(last) >= 8*time.Millisecond })
 			}
 			last = time.Now()
-			view.Pinch(630, 460, 1.12)
+			view.Pinch(ui.Point{X: 630, Y: 460}, 1.12)
 			t.Logf("measure burst frame=%d", time.Since(last).Nanoseconds())
 		}
 		measureGestureFrames(t, updates, view, &clock, func() bool { return v.State().Render == RenderReady })
@@ -137,11 +137,12 @@ func measureGestureFrames(t *testing.T, updates <-chan func(), view *ui.Tester, 
 }
 
 func TestMeasureGestureFramesAdvancesClockBeforeEarlyReturn(t *testing.T) {
-	view := ui.NewTester(func(*ui.Context) {}, 20, 20)
-	before := view.Now()
+	var c *ui.Context
+	view := ui.NewTester(func() { c = ui.Current() }, 20, 20)
+	before := c.Now()
 	clock := time.Now().Add(-23 * time.Millisecond)
 	measureGestureFrames(t, nil, view, &clock, func() bool { return true })
-	if elapsed := view.Now().Sub(before); elapsed < 23*time.Millisecond {
+	if elapsed := c.Now().Sub(before); elapsed < 23*time.Millisecond {
 		t.Fatalf("tester clock advanced by %v after a slow frame", elapsed)
 	}
 }

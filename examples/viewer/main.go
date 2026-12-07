@@ -6,6 +6,7 @@ import (
 	"log"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/pdf"
 )
@@ -14,34 +15,55 @@ import (
 var sample []byte
 
 type demo struct {
-	window               *mygo.Window
-	viewer               *pdf.Viewer
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	readID               uint64
-	status               pdf.State
-	readErr              error
-	preview              bool
-	path                 string
-	password             string
-	openCancel           context.CancelFunc
-	openGeneration       uint64
-	openName             string
-	displayedName        string
-	pageEntry, findQuery string
-	pageField, findField ui.Handle
-	showFind             bool
-	showOutline          bool
-	outlineID            uint64
-	outline              pdf.OutlineResult
-	outlineLoading       bool
-	expanded             map[string]bool
-	outlineList          ui.ListState
-	outlineRowsCache     []outlineRow
+	window         *mygo.Window
+	viewer         *pdf.Viewer
+	ctx            context.Context
+	cancel         context.CancelFunc
+	readID         uint64
+	openCancel     context.CancelFunc
+	openGeneration uint64
+	openName       string
+	opening        bool
+	outlineID      uint64
+
+	status         *ui.Signal[pdf.State]
+	readErr        *ui.Signal[error]
+	preview        *ui.Signal[bool]
+	path           *ui.Signal[string]
+	password       *ui.Signal[string]
+	displayedName  *ui.Signal[string]
+	pageEntry      *ui.Signal[string]
+	findQuery      *ui.Signal[string]
+	showFind       *ui.Signal[bool]
+	showOutline    *ui.Signal[bool]
+	outline        *ui.Signal[pdf.OutlineResult]
+	outlineLoading *ui.Signal[bool]
+	expanded       *ui.Set[string]
+	outlineRows    *ui.Memo[[]outlineRow]
+	pageField      *ui.TextInputElement
+	findField      *ui.TextInputElement
+}
+
+func newDemo() *demo {
+	return &demo{
+		status:         ui.NewSignal(pdf.State{}),
+		readErr:        ui.NewSignalFunc[error](nil, nil),
+		preview:        ui.NewSignal(false),
+		path:           ui.NewSignal(""),
+		password:       ui.NewSignal(""),
+		displayedName:  ui.NewSignal(""),
+		pageEntry:      ui.NewSignal(""),
+		findQuery:      ui.NewSignal(""),
+		showFind:       ui.NewSignal(false),
+		showOutline:    ui.NewSignal(true),
+		outline:        ui.NewSignalFunc(pdf.OutlineResult{}, nil),
+		outlineLoading: ui.NewSignal(false),
+		expanded:       ui.NewSet[string](),
+	}
 }
 
 func main() {
-	d := &demo{showOutline: true}
+	d := newDemo()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	mygo.App.WhenReady(d.start)
 	err := mygo.App.Run()
@@ -71,56 +93,82 @@ func (d *demo) start() {
 }
 
 func (d *demo) open() {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent: d.window, Title: "Open PDF", Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
-	})
-	if err != nil {
-		d.readErr = err
+	if d.opening {
 		return
 	}
-	if len(paths) == 0 {
-		return
-	}
-	d.openPath(paths[0], "")
+	d.opening = true
+	window := d.window
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: window, Title: "Open PDF", Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
+		})
+		window.Update(func() {
+			d.opening = false
+			if d.ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				d.readErr.Set(err)
+				return
+			}
+			if len(paths) == 0 {
+				return
+			}
+			d.openPath(paths[0], "")
+		})
+	}()
 }
 
-func (d *demo) view(c *ui.Context) {
-	if d.viewer == nil {
+func (d *demo) setPreview(on bool) {
+	if on == d.preview.Peek() {
 		return
 	}
-	c.OnShortcut(ui.Cmd, ui.KeyP, func() { d.preview = !d.preview })
-	c.OnShortcut(ui.Cmd, ui.KeyO, d.open)
-	c.OnShortcut(ui.Cmd, ui.KeyF, d.focusFind)
-	theme := readerChrome(c.Theme())
-	canvas := theme.Background.Mix(theme.Text, 0.055)
-	c.SetTheme(&theme)
-	ui.Column(c).Fill().Children(func() {
-		if !d.preview {
-			d.toolbar(c)
-			if d.showFind {
-				d.findBar(c)
-			}
-			ui.Divider(c)
-		}
-		d.loadStatus(c)
-		ui.Row(c.Key("split")).Grow(1).FillWidth().MinHeight(0).Background(canvas).Children(func() {
-			if !d.preview && d.showOutline {
-				d.outlineView(c.Key("outline"))
-				ui.Divider(c.Key("outline divider"))
-			}
-			ui.Column(c.Key("viewer column")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-				d.viewer.View(c.Key("pdf"), [3]bool{d.preview, d.showOutline, d.showFind})
+	d.pageEntry.Set(pageLabel(d.status.Peek().Page))
+	d.preview.Set(on)
+}
+
+func (d *demo) view() {
+	c := ui.Current()
+	d.outlineRows = ui.NewMemoFunc(func() []outlineRow {
+		return d.buildOutlineRows(d.outline.Get().Entries, "", 0)
+	}, nil)
+	ui.Shortcut(ui.Cmd, ui.KeyP, func() { d.setPreview(!d.preview.Peek()) })
+	ui.Shortcut(ui.Cmd, ui.KeyO, d.open)
+	ui.Shortcut(ui.Cmd, ui.KeyF, d.focusFind)
+
+	light := readerChrome(ui.LightTheme())
+	dark := readerChrome(ui.DarkTheme())
+	c.SetThemes(&light, &dark)
+	canvas := s.LightDark(
+		light.Background.Mix(light.Text, 0.055),
+		dark.Background.Mix(dark.Text, 0.055),
+	)
+
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Show(func() bool { return !d.preview.Get() }, func() {
+			d.toolbar()
+			ui.Show(d.showFind.Get, d.findBar)
+			ui.Divider()
+		})
+		d.loadStatus()
+		ui.Row().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Background(canvas)).Children(func() {
+			ui.Show(func() bool { return !d.preview.Get() && d.showOutline.Get() }, func() {
+				d.outlineView()
+				ui.Divider()
+			})
+			ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+				d.viewer.View()
 			})
 		})
 	})
 }
 
 func (d *demo) documentName() string {
-	if d.status.PageCount == 0 {
+	if d.status.Get().PageCount == 0 {
 		return ""
 	}
-	if d.displayedName != "" {
-		return d.displayedName
+	if name := d.displayedName.Get(); name != "" {
+		return name
 	}
 	return "Sample.pdf"
 }

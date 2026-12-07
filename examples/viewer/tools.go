@@ -3,8 +3,10 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"strconv"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/pdf"
 )
@@ -17,39 +19,48 @@ func pageLabel(page int) string {
 }
 
 func (d *demo) changed(state pdf.State) {
-	if state.DisplayedGeneration != d.status.DisplayedGeneration {
+	prev := d.status.Peek()
+	if state.DisplayedGeneration != prev.DisplayedGeneration {
 		if state.DisplayedGeneration == d.openGeneration && state.DisplayedGeneration != 0 {
-			d.displayedName = d.openName
+			d.displayedName.Set(d.openName)
 		}
-		d.outline = pdf.OutlineResult{}
-		d.outlineRowsCache = nil
-		d.outlineID, d.outlineLoading = 0, false
-		clear(d.expanded)
+		d.outline.Set(pdf.OutlineResult{})
+		d.outlineID = 0
+		d.outlineLoading.Set(false)
+		d.expanded.Clear()
 	}
-	if state.Loading && !d.status.Loading {
-		d.outlineLoading = false
+	if state.Loading && !prev.Loading {
+		d.outlineLoading.Set(false)
 	}
-	d.status = state
-	if d.showOutline {
+	d.status.Set(state)
+	if d.pageField == nil || !d.pageField.Focused() {
+		d.pageEntry.Set(pageLabel(state.Page))
+	}
+	if d.showOutline.Peek() {
 		d.requestOutline()
 	}
 }
 
 func (d *demo) requestOutlineIfVisible() {
-	if d.showOutline {
+	if d.showOutline.Peek() {
 		d.requestOutline()
 	}
 }
 
 func (d *demo) focusFind() {
-	if d.status.PageCount > 0 {
-		d.preview, d.showFind = false, true
-		d.findField.SelectAll()
+	if d.status.Peek().PageCount > 0 {
+		d.setPreview(false)
+		d.showFind.Set(true)
+		ui.Flush()
+		if d.findField != nil && d.findField.Valid() {
+			d.findField.Focus()
+			d.findField.SetTextSelection(0, math.MaxInt)
+		}
 	}
 }
 
 func (d *demo) findVisibilityChanged() {
-	if d.showFind {
+	if d.showFind.Peek() {
 		d.focusFind()
 	} else {
 		d.closeFind()
@@ -57,30 +68,38 @@ func (d *demo) findVisibilityChanged() {
 }
 
 func (d *demo) closeFind() {
-	d.showFind = false
-	d.findField.CancelFocus()
+	d.showFind.Set(false)
 	d.viewer.ClearFind()
 }
 
-func (d *demo) findBar(c *ui.Context) {
-	s, t := d.status, c.Theme()
-	ui.Toolbar(c.Key("find bar"), func() {
-		ui.Spacer(c)
-		disabled := s.PageCount == 0 || s.Loading
-		if message := findMessage(s.Find); message != "" {
-			ui.Text(c.Key("find result"), message).MaxWidth(160).Wrap().TextColor(t.TextMuted).FontSize(12)
+func (d *demo) findBar() {
+	ui.Toolbar(func() {
+		ui.Spacer()
+		disabled := func() bool {
+			st := d.status.Get()
+			return st.PageCount == 0 || st.Loading
 		}
-		find := func(direction pdf.FindDirection) { d.viewer.Find(d.ctx, d.findQuery, direction) }
-		ui.TextInput(c.Key("find field"), &d.findQuery).Label("Find text").Placeholder("Find in document").
-			Size(192, controlSize).PaddingX(8).Bind(&d.findField).Disabled(disabled).
-			OnSubmit(func() { find(pdf.FindForward) }).OnChange(d.viewer.ClearFind)
-		d.findField.OnShortcut(c, 0, ui.KeyEscape, d.closeFind)
-		toolbarButton(c.Key("previous match"), "Previous match", leftIcon).
-			Disabled(disabled || d.findQuery == "").OnClick(func() { find(pdf.FindBackward) })
-		toolbarButton(c.Key("next match"), "Next match", rightIcon).
-			Disabled(disabled || d.findQuery == "").OnClick(func() { find(pdf.FindForward) })
-		toolbarButton(c.Key("close find"), "Close find", closeIcon).OnClick(d.closeFind)
-	}).Label("Search controls").FillWidth().Gap(6).Padding(0, chromeInset, 6)
+		ui.Show(func() bool { return findMessage(d.status.Get().Find) != "" }, func() {
+			ui.Text(func() string { return findMessage(d.status.Get().Find) }).
+				Style(s.MaxWidth(160), s.TextColor(s.Palette.TextMuted), s.FontSize(12))
+		})
+		find := func(direction pdf.FindDirection) { d.viewer.Find(d.ctx, d.findQuery.Peek(), direction) }
+		d.findField = ui.TextInput(d.findQuery).Placeholder("Find in document").
+			OnSubmit(func() { find(pdf.FindForward) }).
+			OnChange(d.viewer.ClearFind)
+		d.findField.Label("Find text").
+			Style(s.Width(192), s.Height(controlSize), s.PaddingX(8)).
+			AutoFocus().
+			Disabled(disabled).
+			OnShortcut(0, ui.KeyEscape, d.closeFind)
+		toolbarButton("Previous match", leftIcon).
+			Disabled(func() bool { return disabled() || d.findQuery.Get() == "" }).
+			OnClick(func() { find(pdf.FindBackward) })
+		toolbarButton("Next match", rightIcon).
+			Disabled(func() bool { return disabled() || d.findQuery.Get() == "" }).
+			OnClick(func() { find(pdf.FindForward) })
+		toolbarButton("Close find", closeIcon).OnClick(d.closeFind)
+	}).Label("Search controls").Style(s.Width(s.Fill), s.Gap(6), s.Padding(0, chromeInset, 6))
 }
 
 func findMessage(state pdf.FindState) string {
@@ -99,16 +118,17 @@ func findMessage(state pdf.FindState) string {
 }
 
 func (d *demo) requestOutline() {
-	if d.status.Loading || d.outlineLoading || d.outline.DisplayedGeneration == d.status.DisplayedGeneration {
+	st := d.status.Peek()
+	if st.Loading || d.outlineLoading.Peek() || d.outline.Peek().DisplayedGeneration == st.DisplayedGeneration {
 		return
 	}
 	d.outlineID = d.viewer.ReadOutline(d.ctx, func(result pdf.OutlineResult) {
 		if result.RequestGeneration == d.outlineID {
-			d.outline, d.outlineLoading = result, false
-			d.refreshOutlineRows()
+			d.outline.Set(result)
+			d.outlineLoading.Set(false)
 		}
 	})
-	d.outlineLoading = d.outlineID != 0
+	d.outlineLoading.Set(d.outlineID != 0)
 }
 
 type outlineRow struct {
@@ -117,92 +137,104 @@ type outlineRow struct {
 	depth int
 }
 
-func (d *demo) refreshOutlineRows() {
-	rows := d.outlineRowsCache
-	d.outlineRowsCache = d.outlineRows(rows[:0], d.outline.Entries, "", 0)
-	if len(d.outlineRowsCache) < len(rows) {
-		clear(rows[len(d.outlineRowsCache):])
-	}
-}
-
-func (d *demo) outlineRows(rows []outlineRow, entries []pdf.OutlineEntry, parent string, depth int) []outlineRow {
+func (d *demo) buildOutlineRows(entries []pdf.OutlineEntry, parent string, depth int) []outlineRow {
+	var rows []outlineRow
 	for i, entry := range entries {
 		key := parent + "/" + strconv.Itoa(i)
 		rows = append(rows, outlineRow{entry: entry, key: key, depth: depth})
-		if d.expanded[key] {
-			rows = d.outlineRows(rows, entry.Children, key, depth+1)
+		if len(entry.Children) > 0 && d.expanded.Has(key) {
+			rows = append(rows, d.buildOutlineRows(entry.Children, key, depth+1)...)
 		}
 	}
 	return rows
 }
 
-func (d *demo) outlineView(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Width(180).Shrink(0).FillHeight().MinHeight(0).Background(t.Background).Label("Document outline").Children(func() {
-		ui.Row(c.Key("outline heading")).FillWidth().Height(32).PaddingX(chromeInset).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Outline").FontWeight(600)
+func (d *demo) outlineView() {
+	ui.Column().Style(s.Width(180), s.NoShrink(true), s.Height(s.Fill), s.MinHeight(0), s.Background(s.Palette.Background)).
+		Label("Document outline").Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(32), s.PaddingX(chromeInset), s.Align(s.Center)).Children(func() {
+			ui.Text("Outline").Style(s.FontWeight(s.Semibold))
 		})
-		ui.Column(c.Key("outline contents")).Grow(1).FillWidth().MinHeight(0).Padding(6).Gap(6).Children(func() {
-			switch {
-			case d.outlineLoading:
-				ui.Text(c, "Reading outline…").Padding(8).TextColor(t.TextMuted)
-			case d.outline.Err != nil:
-				ui.Text(c, d.outline.Err.Error()).Padding(8).TextColor(t.Danger).Wrap()
-			case len(d.outline.Entries) == 0:
-				ui.Text(c, "No bookmarks").Padding(8).TextColor(t.TextMuted)
-			default:
-				if d.outline.Truncated {
-					ui.Text(c, "The outline is incomplete.").PaddingX(8).TextColor(t.TextMuted).Wrap()
+		ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Padding(6), s.Gap(6)).Children(func() {
+			ui.Dynamic(func() {
+				switch {
+				case d.outlineLoading.Get():
+					ui.Text("Reading outline…").Style(s.Padding(8), s.TextColor(s.Palette.TextMuted))
+				case d.outline.Get().Err != nil:
+					ui.Text(func() string {
+						if err := d.outline.Get().Err; err != nil {
+							return err.Error()
+						}
+						return ""
+					}).Style(s.Padding(8), s.TextColor(s.Palette.Danger))
+				case len(d.outline.Get().Entries) == 0:
+					ui.Text("No bookmarks").Style(s.Padding(8), s.TextColor(s.Palette.TextMuted))
+				default:
+					ui.Show(func() bool { return d.outline.Get().Truncated }, func() {
+						ui.Text("The outline is incomplete.").Style(s.PaddingX(8), s.TextColor(s.Palette.TextMuted))
+					})
+					ui.List(d.outlineRows, func(r outlineRow) string { return r.key }, func(row outlineRow, _ ui.ListRow) {
+						d.outlineRow(row)
+					}).Style(s.Grow(1))
 				}
-				rows := d.outlineRowsCache
-				ui.List(c.Key("bookmarks"), &d.outlineList, len(rows)).Grow(1).ItemKey(func(i int) any { return rows[i].key }).Rows(func(row ui.ListRow) {
-					d.outlineRow(c, rows[row.Index])
-				})
-			}
+			})
 		})
 	})
 }
 
-func (d *demo) outlineRow(c *ui.Context, row outlineRow) {
+func (d *demo) outlineRow(row outlineRow) {
 	entry := row.entry
 	name := cmp.Or(entry.Title, "Untitled bookmark")
-	ui.Row(c).FillWidth().AlignItems(ui.Center).PaddingStart(float32(min(row.depth, 5)) * 10).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.PaddingStart(float32(min(row.depth, 5))*10)).Children(func() {
 		if len(entry.Children) > 0 {
-			label, icon := "Expand "+name, rightIcon
-			if d.expanded[row.key] {
-				label, icon = "Collapse "+name, downIcon
-			}
-			ui.ButtonBase(c.Key("toggle")).Size(24, controlSize).Label(label).Tooltip(label).Expanded(d.expanded[row.key]).
-				Children(func() { toolbarIcon(c, icon) }).OnClick(func() {
-				if d.expanded == nil {
-					d.expanded = make(map[string]bool)
+			isExpanded := func() bool { return d.expanded.Has(row.key) }
+			label := func() string {
+				if isExpanded() {
+					return "Collapse " + name
 				}
-				d.expanded[row.key] = !d.expanded[row.key]
-				d.refreshOutlineRows()
-			})
+				return "Expand " + name
+			}
+			ui.ButtonBase().Style(s.Width(24), s.Height(controlSize)).
+				Label(label).Tooltip(label).Expanded(isExpanded).
+				OnClick(func() { d.expanded.Toggle(row.key) }).
+				Children(func() {
+					ui.Show(isExpanded, func() { toolbarIcon(downIcon) }, func() { toolbarIcon(rightIcon) })
+				})
 		}
 		if entry.Page > 0 {
-			t := c.Theme()
-			current := d.status.Page == entry.Page
-			button := ui.ButtonBase(c.Key("entry")).Grow(1).MinWidth(0).Height(controlSize).PaddingX(6).Radius(t.Radius).
-				Justify(ui.Start).Label(name).Tooltip(name).OnClick(func() { d.viewer.GoToOutline(entry) })
-			if current {
-				button.Current(ui.CurrentPage)
-			}
-			if button.Pressed() || current {
-				button.Background(t.SurfacePressed)
-			} else if button.Hovered() {
-				button.Background(t.SurfaceHover)
-			}
-			button.Children(func() {
-				title := ui.Text(c, name).Grow(1).MinWidth(0).SingleLine().FontSize(13)
-				if current {
-					title.FontWeight(600)
+			c := ui.Current()
+			radius := c.Theme().Radius
+			isCurrent := func() bool { return d.status.Get().Page == entry.Page }
+			btn := ui.ButtonBase().
+				Style(
+					s.Grow(1), s.MinWidth(0), s.Height(controlSize), s.PaddingX(6), s.Radius(radius), s.Justify(s.Start),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+					s.Pressed(s.Background(s.Palette.SurfacePressed)),
+					s.When(isCurrent, s.Background(s.Palette.SurfacePressed)),
+				).
+				Label(name).Tooltip(name).
+				OnClick(func() { d.viewer.GoToOutline(entry) }).
+				Children(func() {
+					ui.Text(name).Style(
+						s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontSize(13),
+						s.FontWeight(func() s.Weight {
+							if isCurrent() {
+								return s.Semibold
+							}
+							return s.Regular
+						}),
+					)
+					ui.Textf("%d", entry.Page).Style(s.PaddingStart(6), s.TextColor(s.Palette.TextMuted), s.FontSize(12))
+				})
+			ui.Effect(func() {
+				if isCurrent() {
+					btn.Current(ui.CurrentPage)
+				} else {
+					btn.Current(ui.CurrentNone)
 				}
-				ui.Textf(c, "%d", entry.Page).PaddingStart(6).TextColor(t.TextMuted).FontSize(12)
 			})
 		} else {
-			ui.Text(c.Key("heading"), name).Padding(8).Wrap()
+			ui.Text(name).Style(s.Padding(8))
 		}
 	})
 }

@@ -49,23 +49,32 @@ type pageNavigation struct {
 	y    float32
 }
 
+func (v *Viewer) setScroll(x, y float32) {
+	v.scrollX, v.scrollY = x, y
+	v.scrollPending = true
+	if v.scrollState != nil {
+		v.scrollState.ScrollTo(x, y)
+	}
+}
+
 func (v *Viewer) navigateTo(page int, y float32) {
-	v.scroll.Y = max(0, min(y, v.layout.Height-v.height))
-	v.navigation = pageNavigation{page: page, y: v.scroll.Y}
+	y = max(0, min(y, v.layout.Height-v.height))
+	v.setScroll(v.scrollX, y)
+	v.navigation = pageNavigation{page: page, y: y}
 }
 
 func (v *Viewer) selectedPage() int {
-	if v.scroll.Y == v.navigation.y {
+	if v.scrollY == v.navigation.y {
 		return v.navigation.page
 	}
 	return 0
 }
 
 func (v *Viewer) anchor() layout.Position {
-	if v.scroll.Y == 0 {
+	if v.scrollY == 0 {
 		return layout.Position{Page: -1}
 	}
-	return v.layout.Anchor(v.scroll.Y)
+	return v.layout.Anchor(v.scrollY)
 }
 
 func (v *Viewer) measure(width, height, gap float32) bool {
@@ -77,8 +86,7 @@ func (v *Viewer) measure(width, height, gap float32) bool {
 		anchor := v.anchor()
 		v.measured, v.width, v.height, v.gap = true, width, height, gap
 		v.layout = fitLayout(v.layout.Geometry, v.viewport())
-		v.scroll.Y = max(0, min(v.layout.Offset(anchor), v.layout.Height-height))
-		v.scroll.X = min(v.scroll.X, max(0, v.layout.Width-width))
+		v.setScroll(min(v.scrollX, max(0, v.layout.Width-width)), max(0, min(v.layout.Offset(anchor), v.layout.Height-height)))
 	}
 	return changed
 }
@@ -88,18 +96,20 @@ func (v *Viewer) setZoom(zoom, x, y float32) bool {
 	if zoom == v.zoom || math.IsNaN(float64(zoom)) || len(v.pages) == 0 {
 		return false
 	}
-	anchor := v.layout.Anchor(v.scroll.Y + y)
+	anchor := v.layout.Anchor(v.scrollY + y)
 	index := max(0, anchor.Page)
 	page := v.layout.page(index)
-	fraction := (v.scroll.X + x - page.X) / page.W
+	fraction := (v.scrollX + x - page.X) / page.W
 	v.zoom = zoom
 	v.layout = fitLayout(v.layout.Geometry, v.viewport())
 	page = v.layout.page(index)
-	v.scroll.X = max(0, min(page.X+fraction*page.W-x, v.layout.Width-v.width))
-	v.scroll.Y = max(0, min(v.layout.Offset(anchor)-y, v.layout.Height-v.height))
+	v.setScroll(
+		max(0, min(page.X+fraction*page.W-x, v.layout.Width-v.width)),
+		max(0, min(v.layout.Offset(anchor)-y, v.layout.Height-v.height)),
+	)
 	return true
 }
 
 func (v *Viewer) visiblePages() (first, last int) {
-	return v.layout.VisiblePages(v.scroll.Y, v.height)
+	return v.layout.VisiblePages(v.scrollY, v.height)
 }
