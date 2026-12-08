@@ -337,6 +337,9 @@ func (v *Viewer) SetFit(fit Fit) {
 }
 
 func (v *Viewer) syncView() {
+	if v.hasDocument != nil {
+		v.hasDocument.Set(len(v.pages) > 0)
+	}
 	if v.contentW != nil {
 		v.contentW.Set(v.layout.Width)
 	}

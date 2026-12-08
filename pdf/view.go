@@ -85,11 +85,21 @@ func (p viewportPlacer) Place(w, h float32) {
 func (v *Viewer) View() ui.Element {
 	v.ensureViewState()
 	c := ui.Current()
+	return ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		ui.Show(v.hasDocument.Get, func() {
+			v.mountViewport(c, true)
+		}, func() {
+			v.mountViewport(c, false)
+		})
+	})
+}
+
+func (v *Viewer) mountViewport(c *ui.Context, withMenu bool) {
 	mount := v.mountID + 1
 	v.mountID = mount
 	var scroll, content ui.Element
-	root := ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinWidth(0), s.MinHeight(0))
-	root.Children(func() {
+	box := ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0))
+	box.Children(func() {
 		scroll = ui.ScrollView().
 			Style(s.Overflow(s.ScrollBoth)).
 			Label(cmp.Or(v.options.Labels.Document, "PDF document")).
@@ -97,21 +107,21 @@ func (v *Viewer) View() ui.Element {
 			TrackScroll(v.scrollState).
 			OnPinch(v.onPinch).
 			OnScroll(v.onScroll).
-			OnKey(v.onKey).
-			ContextMenu(func(m *ui.Menu) {
-				if len(v.pages) > 0 {
-					v.contextMenu(m, ui.Current())
-				}
+			OnKey(v.onKey)
+		if withMenu {
+			scroll.ContextMenu(func(m *ui.Menu) {
+				v.contextMenu(m, ui.Current())
 			})
+		}
 		scroll.Children(func() {
 			content = ui.Box().
 				Style(s.NoShrink(true), s.Width(v.contentW), s.Height(v.contentH)).
 				Placer(viewerPlacer{v: v, mountID: mount})
 		})
 	})
-	root.Placer(viewportPlacer{v: v, mountID: mount, scroll: scroll, content: content})
+	box.Placer(viewportPlacer{v: v, mountID: mount, scroll: scroll, content: content})
 	v.ctx, v.scrollEl, v.contentEl, v.mounted = c, scroll, content, true
-	v.hasShown = false
+	v.hasOffset = false
 	v.pageNodes = make(map[pageNodeKey]*pageNode)
 	if v.scrollX != 0 || v.scrollY != 0 {
 		v.scrollPending = true
@@ -126,7 +136,7 @@ func (v *Viewer) View() ui.Element {
 			v.cancelZoom = nil
 		}
 		v.mounted = false
-		v.hasShown = false
+		v.hasOffset = false
 		v.ctx = nil
 		v.scrollEl = ui.Element{}
 		v.contentEl = ui.Element{}
@@ -134,7 +144,6 @@ func (v *Viewer) View() ui.Element {
 		v.pageNodes = nil
 		v.focusedLink = semanticLinkKey{}
 	})
-	return root
 }
 
 func (v *Viewer) place(w, h float32) {
@@ -144,14 +153,17 @@ func (v *Viewer) place(w, h float32) {
 	v.placing = true
 	defer func() { v.placing = false }()
 
-	shown := v.contentEl.Shown()
+	// Observe content visibility so MyGo re-runs place when scrollEl scrolls.
+	_ = v.contentEl.Shown()
 	bounds := v.scrollEl.Bounds()
 	gap := v.ctx.Theme().Space(3)
 	if bounds.W > 0 && bounds.H > 0 {
 		v.measure(bounds.W, bounds.H, gap)
 		v.resolveRefresh(true)
 	}
-	v.syncScrollOnPlace(shown)
+	scrollLayout := v.scrollEl.LayoutBounds()
+	contentLayout := v.contentEl.LayoutBounds()
+	v.syncScrollOnPlace(scrollLayout.X-contentLayout.X, scrollLayout.Y-contentLayout.Y, scrollLayout.W > 0 && scrollLayout.H > 0)
 	v.contentW.Set(v.layout.Width)
 	v.contentH.Set(v.layout.Height)
 
@@ -201,35 +213,35 @@ func (v *Viewer) place(w, h float32) {
 	}
 }
 
-func (v *Viewer) syncScrollOnPlace(shown ui.Rect) {
+func (v *Viewer) syncScrollOnPlace(offsetX, offsetY float32, ready bool) {
 	if len(v.pages) == 0 {
 		v.scrollPending = false
-		if shown.W > 0 && shown.H > 0 {
-			v.lastShownX, v.lastShownY, v.hasShown = shown.X, shown.Y, true
+		if ready {
+			v.lastOffsetX, v.lastOffsetY, v.hasOffset = offsetX, offsetY, true
 		}
 		return
 	}
-	if shown.W <= 0 || shown.H <= 0 {
+	if !ready {
 		return
 	}
 	maxX, maxY := max(0, v.layout.Width-v.width), max(0, v.layout.Height-v.height)
 	targetX := max(0, min(v.scrollX, maxX))
 	targetY := max(0, min(v.scrollY, maxY))
-	moved := v.hasShown && (math.Abs(float64(shown.X-v.lastShownX)) > 0.5 || math.Abs(float64(shown.Y-v.lastShownY)) > 0.5)
-	atTarget := math.Abs(float64(shown.X-targetX)) <= 0.5 && math.Abs(float64(shown.Y-targetY)) <= 0.5
+	moved := v.hasOffset && (math.Abs(float64(offsetX-v.lastOffsetX)) > 0.5 || math.Abs(float64(offsetY-v.lastOffsetY)) > 0.5)
+	atTarget := math.Abs(float64(offsetX-targetX)) <= 0.5 && math.Abs(float64(offsetY-targetY)) <= 0.5
 	if v.scrollPending {
 		if atTarget {
 			v.scrollPending = false
 		} else if moved {
 			v.scrollPending = false
-			v.scrollX = max(0, min(shown.X, maxX))
-			v.scrollY = max(0, min(shown.Y, maxY))
+			v.scrollX = max(0, min(offsetX, maxX))
+			v.scrollY = max(0, min(offsetY, maxY))
 		}
 	} else {
-		v.scrollX = max(0, min(shown.X, maxX))
-		v.scrollY = max(0, min(shown.Y, maxY))
+		v.scrollX = max(0, min(offsetX, maxX))
+		v.scrollY = max(0, min(offsetY, maxY))
 	}
-	v.lastShownX, v.lastShownY, v.hasShown = shown.X, shown.Y, true
+	v.lastOffsetX, v.lastOffsetY, v.hasOffset = offsetX, offsetY, true
 }
 
 func (v *Viewer) reconcilePages(first, last int, hadFocus bool, demand pageRasterDemand) {
@@ -415,29 +427,48 @@ func (v *Viewer) updatePageTilePreviews(page int, bounds ui.Rect, frame *pageFra
 }
 
 func (v *Viewer) contextMenu(m *ui.Menu, c *ui.Context) {
+	if v.closed || len(v.pages) == 0 {
+		return
+	}
+	doc := v.document
+	valid := func() bool { return !v.closed && v.document == doc }
 	labels := v.options.Labels
 	m.Item(cmp.Or(labels.Copy, "Copy")).Shortcut(ui.Cmd, ui.KeyC).Disabled(!v.hasSelection).OnClick(func() {
-		v.copySelection(c)
+		if valid() {
+			v.copySelection(c)
+		}
 	})
 	m.Separator()
 	m.Item(cmp.Or(labels.ZoomIn, "Zoom in")).Disabled(v.zoom >= v.maxZoom()).OnClick(func() {
-		v.zoomCentered(v.zoom * 1.25)
-		v.redraw()
+		if valid() {
+			v.zoomCentered(v.zoom * 1.25)
+			v.redraw()
+		}
 	})
 	m.Item(cmp.Or(labels.ZoomOut, "Zoom out")).Disabled(v.zoom <= v.minZoom()).OnClick(func() {
-		v.zoomCentered(v.zoom / 1.25)
-		v.redraw()
+		if valid() {
+			v.zoomCentered(v.zoom / 1.25)
+			v.redraw()
+		}
 	})
 	m.Item(cmp.Or(labels.FitWidth, "Fit width")).Disabled(v.zoom == 1 && v.fit == FitWidth).OnClick(func() {
-		v.SetFit(FitWidth)
+		if valid() {
+			v.SetFit(FitWidth)
+		}
 	})
 	m.Item(cmp.Or(labels.FitPage, "Fit page")).Disabled(v.zoom == 1 && v.fit == FitPage).OnClick(func() {
-		v.SetFit(FitPage)
+		if valid() {
+			v.SetFit(FitPage)
+		}
 	})
 	if openExternal := v.options.OpenExternal; openExternal != nil &&
 		(v.options.CanOpenExternal == nil || v.options.CanOpenExternal()) {
 		m.Separator()
-		m.Item(cmp.Or(labels.OpenExternal, "Open in default app")).OnClick(openExternal)
+		m.Item(cmp.Or(labels.OpenExternal, "Open in default app")).OnClick(func() {
+			if valid() && (v.options.CanOpenExternal == nil || v.options.CanOpenExternal()) {
+				openExternal()
+			}
+		})
 	}
 }
 

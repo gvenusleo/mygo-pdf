@@ -68,11 +68,12 @@ type Viewer struct {
 	scrollX       float32
 	scrollY       float32
 	scrollPending bool
-	lastShownX    float32
-	lastShownY    float32
-	hasShown      bool
+	lastOffsetX   float32
+	lastOffsetY   float32
+	hasOffset     bool
 	contentW      *ui.Signal[float32]
 	contentH      *ui.Signal[float32]
+	hasDocument   *ui.Signal[bool]
 	ctx           *ui.Context
 	scrollEl      ui.Element
 	contentEl     ui.Element
@@ -150,6 +151,7 @@ func newViewer(publish func(func()), getEngine func() (*engine, error)) *Viewer 
 		scrollState: ui.NewScrollState(),
 		contentW:    ui.NewSignal[float32](0).OwnedWrite(),
 		contentH:    ui.NewSignal[float32](0).OwnedWrite(),
+		hasDocument: ui.NewSignal(false).OwnedWrite(),
 		cache:       make(map[int]cachedPage), tiles: make(map[rasterKey]cachedPage),
 		worker: &worker{
 			wake: make(chan struct{}, 1), stop: make(chan struct{}),
@@ -169,6 +171,11 @@ func (v *Viewer) ensureViewState() {
 	}
 	if v.contentH == nil {
 		v.contentH = ui.NewSignal[float32](v.layout.Height).OwnedWrite()
+	}
+	if v.hasDocument == nil {
+		v.hasDocument = ui.NewSignal(len(v.pages) > 0).OwnedWrite()
+	} else {
+		v.hasDocument.Set(len(v.pages) > 0)
 	}
 }
 

@@ -881,3 +881,57 @@ func TestScrollUpKeepsAscendingPageOrder(t *testing.T) {
 		t.Fatalf("second Tab focused page %d link, want page 1", v.focusedLink.page)
 	}
 }
+
+func TestOuterScrollDoesNotAffectViewerScroll(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	outer := ui.NewScrollState()
+	view := ui.NewTester(func() {
+		ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).TrackScroll(outer).Children(func() {
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(360)).Children(func() { v.View() })
+				ui.Box().Style(s.Width(s.Fill), s.Height(600))
+			})
+		})
+	}, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.LoadBytes(t.Context(), samplePDF(4), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
+	outer.ScrollTo(0, 140)
+	view.Frame()
+	if v.scrollY != 0 || v.State().Page != 1 {
+		t.Fatalf("outer scroll leaked into viewer: scrollY=%g page=%d", v.scrollY, v.State().Page)
+	}
+}
+
+func TestContextMenuEmptyPassthroughAndRevokedOpenExternal(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	allow, hostClicked, externalClicked := true, 0, 0
+	v.options.CanOpenExternal = func() bool { return allow }
+	v.options.OpenExternal = func() { externalClicked++ }
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	view := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
+			ContextMenu(func(m *ui.Menu) { m.Item("Host action").OnClick(func() { hostClicked++ }) }).
+			Children(func() { v.View() })
+	}, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	view.RightClickAt(ui.Point{X: 100, Y: 100})
+	if err := view.ChooseMenuItem("Host action"); err != nil || hostClicked != 1 {
+		t.Fatalf("empty viewer swallowed host menu: err=%v clicks=%d", err, hostClicked)
+	}
+	v.LoadBytes(t.Context(), samplePDF(2), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().PageCount == 2 })
+	view.RightClickAt(ui.Point{X: 100, Y: 100})
+	allow = false
+	if err := view.ChooseMenuItem("Open in default app"); err != nil {
+		t.Fatalf("menu item missing: %v", err)
+	}
+	if externalClicked != 0 {
+		t.Fatalf("revoked OpenExternal still ran (%d times)", externalClicked)
+	}
+}
