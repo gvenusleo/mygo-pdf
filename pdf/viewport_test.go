@@ -22,14 +22,14 @@ func TestZoomKeepsPointerAnchor(t *testing.T) {
 			v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
 			const x, y = 370, 220
 			point := float32(v.layout.Bottom(0)) + tc.offset
-			v.scroll.Y = point - y
+			v.scrollY = point - y
 			before := v.layout.Anchor(point)
 			page := v.layout.page(before.Page)
 			fractionX := (x - page.X) / page.W
 			v.setZoom(1.75, x, y)
-			after := v.layout.Anchor(v.scroll.Y + y)
+			after := v.layout.Anchor(v.scrollY + y)
 			page = v.layout.page(after.Page)
-			afterX := (v.scroll.X + x - page.X) / page.W
+			afterX := (v.scrollX + x - page.X) / page.W
 			if after.Page != before.Page || math.Abs(float64(after.Fraction-before.Fraction)) > 0.001 ||
 				math.Abs(float64(after.Edge-before.Edge)) > 0.01 || math.Abs(float64(afterX-fractionX)) > 0.001 {
 				t.Fatalf("pointer anchor moved: before %+v at X=%v, after %+v at X=%v", before, fractionX, after, afterX)
@@ -45,7 +45,7 @@ func BenchmarkZoom10000Pages(b *testing.B) {
 		v.pages[i] = pageSize{Width: 595, Height: float32(700 + i%143)}
 	}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
-	v.scroll.Y = v.layout.Offset(layout.Position{Page: 5000, Fraction: 0.2})
+	v.scrollY = v.layout.Offset(layout.Position{Page: 5000, Fraction: 0.2})
 	b.ReportAllocs()
 	for b.Loop() {
 		v.setZoom(1.5, 450, 350)

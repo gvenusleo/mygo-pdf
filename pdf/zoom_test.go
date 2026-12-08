@@ -51,6 +51,9 @@ func TestZoomRangeOptions(t *testing.T) {
 func TestConfiguredZoomAcrossInputs(t *testing.T) {
 	v := zoomTestViewer()
 	v.options = Options{MinZoom: 0.8, MaxZoom: 1.2}
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.ClickAt(ui.Point{X: 450, Y: 350})
 	check := func(want float32) {
 		t.Helper()
 		s := v.State()
@@ -58,30 +61,29 @@ func TestConfiguredZoomAcrossInputs(t *testing.T) {
 			t.Fatalf("zoom = %g, range [%g, %g], want zoom %g within [0.8, 1.2]", s.Zoom, s.MinZoom, s.MaxZoom, want)
 		}
 	}
-	input := v.viewportInput(ui.Services{})
 	v.SetZoom(100)
 	check(1.2)
 	v.SetZoom(0)
 	check(0.8)
 	v.SetFit(FitWidth)
 	check(1)
-	input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyMinus})
+	view.Key(0, ui.KeyMinus)
 	check(0.8)
-	input(ui.InputEvent{Kind: ui.InputScroll, Mods: ui.Ctrl, DY: -160, X: 400, Y: 300})
+	view.Wheel(ui.Point{X: 400, Y: 300}, 0, -160, false, ui.Ctrl)
 	check(1.2)
-	input(ui.InputEvent{Kind: ui.InputScroll, Mods: ui.Ctrl, Precise: true, DY: 160, Time: time.Now(), X: 400, Y: 300})
+	view.Wheel(ui.Point{X: 400, Y: 300}, 0, 160, true, ui.Ctrl)
 	check(0.8)
 	if !v.zoomGesture.active() {
 		t.Fatal("precise modifier-wheel input did not start a continuous zoom")
 	}
-	input(ui.InputEvent{Kind: ui.InputZoom, Scale: 2, Time: time.Now(), X: 400, Y: 300})
+	view.Pinch(ui.Point{X: 400, Y: 300}, 2)
 	check(1.2)
 	v.goToDestination(0, pdfium.Destination{Mode: pdfium.DestinationXYZ, Scale: 0.1, HasX: true, HasY: true})
 	check(0.8)
 	if v.zoomGesture.active() {
 		t.Fatal("PDF destination left the previous gesture active")
 	}
-	input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.Key0})
+	view.Key(0, ui.Key0)
 	check(1)
 }
 
@@ -94,33 +96,35 @@ func TestMaxZoomKeepsWheelScrollOnLongDocument(t *testing.T) {
 		v.pages[i] = pageSize{Width: 300, Height: 430}
 	}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 900, 700)
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.SetScale(2)
 	view.Frame()
 	v.SetZoom(100)
 	v.GoToPage(len(v.pages) - 1)
 	view.Frame()
-	y := v.scroll.Y
-	view.Scroll(450, 350, 0, 40)
-	if v.zoom != 8 || v.scroll.Y <= y {
-		t.Fatalf("zoom %g, scroll %g -> %g after one wheel increment", v.zoom, y, v.scroll.Y)
+	y := v.scrollY
+	view.Scroll(ui.Point{X: 450, Y: 350}, 0, 40)
+	if v.zoom != 8 || v.scrollY <= y {
+		t.Fatalf("zoom %g, scroll %g -> %g after one wheel increment", v.zoom, y, v.scrollY)
 	}
 }
 
 func TestContinuousZoomDefersRefinement(t *testing.T) {
 	v := zoomTestViewer()
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 900, 700)
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
-	view.Pinch(680, 480, 1.5)
+	// Pinch ends with a 16 ms frame, leaving 2 ms before the 18 ms zoom settle timer fires.
+	view.Pinch(ui.Point{X: 680, Y: 480}, 1.5)
 	if v.zoom != 1.5 || len(v.wanted) != 1 || v.State().Render != RenderPending {
 		t.Fatalf("first zoom: scale %g, raster demand %v, render state %v", v.zoom, v.wanted, v.State().Render)
 	}
 	preview := v.wanted[0]
-	view.Advance(time.Second / 60)
 	if !v.zoomGesture.active() || !slices.Equal(v.wanted, []rasterKey{preview}) {
 		t.Fatal("zoom refined between successive 60 Hz inputs")
 	}
-	view.Pinch(680, 480, 1.5)
+	view.Pinch(ui.Point{X: 680, Y: 480}, 1.5)
 	if v.zoom != 2.25 || !slices.Equal(v.wanted, []rasterKey{preview}) {
 		t.Fatalf("second zoom changed the missing-page preview: %v", v.wanted)
 	}
@@ -128,12 +132,12 @@ func TestContinuousZoomDefersRefinement(t *testing.T) {
 	if !v.applyRasterResult(preview, frame, nil) {
 		t.Fatal("preview could not finish during the gesture")
 	}
-	view.Advance(zoomSettleDelay - time.Millisecond)
-	view.Frame()
-	if len(v.wanted) != 0 || v.State().Render != RenderRefining {
-		t.Fatalf("frame before deadline: raster demand %v, state %v", v.wanted, v.State().Render)
+	view.Pinch(ui.Point{X: 680, Y: 480}, 1.01)
+	d, ok := view.NextTimer()
+	if !ok || d <= 0 || d > zoomSettleDelay-15*time.Millisecond || len(v.wanted) != 0 || v.State().Render != RenderRefining {
+		t.Fatalf("before deadline: timer (%v, %t), wanted %v, state %v", d, ok, v.wanted, v.State().Render)
 	}
-	view.Advance(time.Millisecond)
+	view.Advance(d + time.Millisecond)
 	if len(v.wanted) == 0 || v.wanted[0].Tile.Empty() || v.zoomGesture.active() {
 		t.Fatalf("zoom did not settle into final tiled rendering: %v", v.wanted)
 	}
@@ -157,7 +161,8 @@ func TestZoomKeepsOldTilesUntilReplaced(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			v := zoomTestViewer()
-			view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 900, 700)
+			view := ui.NewTester(func() { v.View() }, 900, 700)
+			t.Cleanup(func() { assertCleanTester(t, view) })
 			view.SetScale(2)
 			view.Frame()
 			v.SetZoom(3)
@@ -186,16 +191,13 @@ func TestZoomKeepsOldTilesUntilReplaced(t *testing.T) {
 			}
 			view.Frame()
 			check(450, 350, oldTile)
-			input := v.viewportInput(ui.Services{})
-			input(ui.InputEvent{Kind: ui.InputScroll, Mods: ui.Ctrl, Precise: precise, DY: -28,
-				X: 450, Y: 350, Time: view.Now()})
-			view.Frame()
+			view.Wheel(ui.Point{X: 450, Y: 350}, 0, -28, precise, ui.Ctrl)
 			check(450, 350, oldTile)
 			if v.State().Render != RenderRefining {
 				t.Fatal("cached imagery must not complete final rendering")
 			}
 			if precise {
-				view.Pinch(450, 350, 1.05)
+				view.Pinch(ui.Point{X: 450, Y: 350}, 1.05)
 				check(450, 350, oldTile)
 				view.Advance(zoomSettleDelay)
 			}
@@ -290,14 +292,15 @@ func TestTileRegionsAreDrawnOnce(t *testing.T) {
 
 func TestContinuousZoomEndsOnDiscreteZoomOrClear(t *testing.T) {
 	v := zoomTestViewer()
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 900, 700)
-	view.Pinch(450, 350, 1.25)
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Pinch(ui.Point{X: 450, Y: 350}, 1.25)
 	v.SetZoom(2)
 	view.Frame()
 	if v.zoomGesture.active() || len(v.tileKeys) == 0 {
 		t.Fatal("programmatic zoom did not request its final result immediately")
 	}
-	view.Pinch(450, 350, 1.25)
+	view.Pinch(ui.Point{X: 450, Y: 350}, 1.25)
 	if !v.zoomGesture.active() {
 		t.Fatal("expected a zoom gesture before clearing")
 	}
@@ -312,7 +315,8 @@ func TestContinuousZoomEndsOnDocumentReplacement(t *testing.T) {
 	updates := make(chan func(), 12)
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 	t.Cleanup(func() { v.Close(); <-v.Done() })
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 900, 700)
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	v.LoadBytes(t.Context(), samplePDF(2), OpenDocument)
 	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
@@ -322,7 +326,7 @@ func TestContinuousZoomEndsOnDocumentReplacement(t *testing.T) {
 	if v.tileBytes == 0 {
 		t.Fatal("expected cached tiles before replacing the document")
 	}
-	view.Pinch(450, 350, 1.25)
+	view.Pinch(ui.Point{X: 450, Y: 350}, 1.25)
 	v.LoadBytes(t.Context(), samplePDF(3), RefreshDocument)
 	await(t, updates, view, func() bool { return len(v.pages) == 3 })
 	if v.zoomGesture.active() || v.zoom != 3.75 {
@@ -334,6 +338,33 @@ func TestContinuousZoomEndsOnDocumentReplacement(t *testing.T) {
 		if key.Document != v.document {
 			t.Fatalf("replacement retained a tile from document %d", key.Document)
 		}
+	}
+}
+
+func TestZoomSettlesAfterRemount(t *testing.T) {
+	v := zoomTestViewer()
+	show := ui.NewSignal(true)
+	view := ui.NewTester(func() {
+		ui.Show(show.Get, func() { v.View() })
+	}, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	view.Pinch(ui.Point{X: 450, Y: 350}, 1.5)
+	view.Pinch(ui.Point{X: 450, Y: 350}, 1.5)
+	if !v.zoomGesture.active() {
+		t.Fatal("expected active zoom gesture")
+	}
+	v.zoomGesture.until = v.zoomGesture.until.Add(100 * time.Millisecond)
+	show.Set(false)
+	view.Frame()
+	show.Set(true)
+	view.Frame()
+	if !v.zoomGesture.active() || v.cancelZoom == nil || len(v.tileKeys) != 0 {
+		t.Fatalf("remount did not reschedule active zoom settle: active=%t cancel=%t tiles=%d", v.zoomGesture.active(), v.cancelZoom != nil, len(v.tileKeys))
+	}
+	view.Advance(100 * time.Millisecond)
+	if v.zoomGesture.active() || len(v.tileKeys) == 0 {
+		t.Fatalf("zoom did not settle after remount: active=%t tiles=%d wanted=%v", v.zoomGesture.active(), len(v.tileKeys), v.wanted)
 	}
 }
 

@@ -20,6 +20,7 @@ func (v *Viewer) clearTiles() {
 	v.tileKeys = nil
 	clear(v.tilePreviews)
 	v.tileBytes = 0
+	v.tileRev++
 }
 
 func (v *Viewer) applyRasterResult(key rasterKey, frame *pageFrame, err error) bool {
@@ -39,6 +40,8 @@ func (v *Viewer) applyRasterResult(key rasterKey, frame *pageFrame, err error) b
 			entry.failed, entry.err = key, err
 			v.tiles[key] = entry
 		}
+		v.tileRev++
+		v.redraw()
 		return true
 	}
 	if err == nil {
@@ -51,6 +54,7 @@ func (v *Viewer) applyRasterResult(key rasterKey, frame *pageFrame, err error) b
 		entry.failed, entry.err = key, err
 		v.cache[key.Page] = entry
 	}
+	v.redraw()
 	return true
 }
 

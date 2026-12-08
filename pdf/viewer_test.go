@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/layout"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
@@ -34,7 +35,8 @@ func TestPDFiumPreview(t *testing.T) {
 			t.Error("background work remained after closing the viewer")
 		}
 	})
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 420, 360)
+	view := ui.NewTester(func() { v.View() }, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	v.LoadBytes(t.Context(), samplePDF(4), RefreshDocument)
 	await(t, updates, view, func() bool { return v.document != 0 })
@@ -56,7 +58,7 @@ func TestPDFiumPreview(t *testing.T) {
 			t.Fatalf("unexpected %s button in the preview", label)
 		}
 	}
-	view.ClickAt(first.X+30, first.Y+30)
+	view.ClickAt(ui.Point{X: first.X + 30, Y: first.Y + 30})
 	view.Key(ui.Shift, ui.KeyEqual)
 	if v.zoom != 1.25 {
 		t.Fatalf("zoom after keyboard zoom-in: %v", v.zoom)
@@ -65,30 +67,32 @@ func TestPDFiumPreview(t *testing.T) {
 	if v.zoom != 1 {
 		t.Fatalf("zoom after keyboard zoom-out: %v", v.zoom)
 	}
-	view.Pinch(first.X+80, first.Y+100, 1.25)
+	view.Pinch(ui.Point{X: first.X + 80, Y: first.Y + 100}, 1.25)
 	if v.zoom != 1.25 {
 		t.Fatalf("zoom after a pinch on the page: %v", v.zoom)
 	}
 	view.Key(0, ui.Key0)
-	if !v.viewportInput(ui.Services{})(ui.InputEvent{Kind: ui.InputScroll, Mods: ui.Ctrl, DY: -30, X: 100, Y: 100}) || v.zoom <= 1 {
+	view.Wheel(ui.Point{X: 100, Y: 100}, 0, -30, false, ui.Ctrl)
+	if v.zoom <= 1 {
 		t.Fatalf("zoom after modifier-wheel input: %v", v.zoom)
 	}
 	view.Key(0, ui.Key0)
 	if v.zoom != 1 {
 		t.Fatalf("zoom after keyboard fit-width: %v", v.zoom)
 	}
-	v.scroll.X, v.scroll.Y = 0, 0
+	v.setScroll(0, 0)
+	v.redraw()
 	view.Frame()
 	if v.metadata[0].data != data {
 		t.Fatal("zoom replaced the cached page geometry")
 	}
 	checkCopy(t, v, view, updates, first, v.layout.page(0), data)
-	view.Scroll(100, 100, 0, v.layout.page(2).Y-v.scroll.Y+20)
+	view.Scroll(ui.Point{X: 100, Y: 100}, 0, v.layout.page(2).Y-v.scrollY+20)
 	if v.anchor().Page != 2 {
 		t.Fatalf("continuous scrolling stopped on page %d", v.anchor().Page+1)
 	}
 	checkRefresh(t, v, view, updates)
-	view.SetSize(600, 380)
+	view.Resize(600, 380)
 	view.Frame()
 	if v.width != 600 || v.height <= 0 {
 		t.Fatalf("viewport dimensions did not update: %v x %v", v.width, v.height)
@@ -102,9 +106,9 @@ func checkCopy(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func(), 
 	begin, end := data.Chars[0], data.Chars[len(data.Chars)-1]
 	x1, y1 := visible.X+(begin.X+begin.W/2)*page.W, visible.Y+(begin.Y+begin.H/2)*page.H
 	x2, y2 := visible.X+(end.X+end.W/2)*page.W, visible.Y+(end.Y+end.H/2)*page.H
-	view.Press(x1, y1)
-	view.Move(x2, y2)
-	view.Release(x2, y2)
+	view.Press(ui.Point{X: x1, Y: y1}, 0)
+	view.MoveTo(ui.Point{X: x2, Y: y2})
+	view.Release(ui.Point{X: x2, Y: y2})
 	view.Key(ui.Cmd, ui.KeyC)
 	if !v.hasSelection {
 		t.Fatal("dragging did not select text")
@@ -114,7 +118,7 @@ func checkCopy(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func(), 
 		t.Errorf("copied text: %q", got)
 	}
 	view.SetClipboard("")
-	view.RightClickAt(x1, y1)
+	view.RightClickAt(ui.Point{X: x1, Y: y1})
 	if err := view.ChooseMenuItem("Copy"); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +132,7 @@ func checkCopy(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func(), 
 	if internal.Bounds.W == 0 {
 		t.Fatal("internal link was not found")
 	}
-	view.ClickAt(visible.X+(internal.Bounds.X+internal.Bounds.W/2)*page.W, visible.Y+(internal.Bounds.Y+internal.Bounds.H/2)*page.H)
+	view.ClickAt(ui.Point{X: visible.X + (internal.Bounds.X+internal.Bounds.W/2)*page.W, Y: visible.Y + (internal.Bounds.Y+internal.Bounds.H/2)*page.H})
 	if v.anchor().Page != 1 {
 		t.Fatalf("internal link jumped to page %d", v.anchor().Page+1)
 	}
@@ -140,7 +144,8 @@ func checkCopy(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func(), 
 func checkRefresh(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func()) {
 	t.Helper()
 	v.setZoom(1.25, 0, 0)
-	v.scroll.Y = v.layout.Offset(layout.Position{Page: 1, Fraction: 0.4})
+	v.setScroll(v.scrollX, v.layout.Offset(layout.Position{Page: 1, Fraction: 0.4}))
+	v.redraw()
 	view.Frame()
 	before, id := v.anchor(), v.document
 	v.LoadBytes(t.Context(), samplePDF(3), RefreshDocument)
@@ -163,7 +168,7 @@ func checkRefresh(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func(
 		t.Fatal("a malformed PDF replaced the existing preview")
 	}
 	v.Clear()
-	if len(v.pages) != 0 || len(v.cache) != 0 || v.scroll.Y != 0 {
+	if len(v.pages) != 0 || len(v.cache) != 0 || v.scrollY != 0 {
 		t.Fatal("clearing retained the old document state")
 	}
 }
@@ -172,7 +177,8 @@ func checkSharpTiles(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan fu
 	t.Helper()
 	v.setScale(2)
 	v.setZoom(4, 0, 0)
-	v.scroll.X, v.scroll.Y = 200, 30
+	v.setScroll(200, 30)
+	v.redraw()
 	view.Frame()
 	before := bytes.Clone(view.Image().Pix)
 	if len(v.tileKeys) == 0 {
@@ -216,6 +222,7 @@ func TestGeometryOutlivesRasterAndRejectsOldDocument(t *testing.T) {
 	data := v.metadata[0].data
 	v.removePage(0)
 	v.setScale(2)
+	v.redraw()
 	view.Frame()
 	await(t, updates, view, func() bool { return v.cache[0].frame != nil })
 	if v.metadata[0].data != data || len(v.metadataWanted) != 0 {
@@ -232,7 +239,8 @@ func TestRefreshRendersVisiblePages(t *testing.T) {
 	updates := make(chan func(), 1)
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 	t.Cleanup(func() { v.Close(); <-v.Done() })
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 420, 700)
+	view := ui.NewTester(func() { v.View() }, 420, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	data := samplePDF(6)
 	load := func(data []byte) {
@@ -258,7 +266,8 @@ func TestRefreshRendersVisiblePages(t *testing.T) {
 	v.LoadBytes(t.Context(), data, RefreshDocument)
 	select {
 	case apply := <-updates:
-		v.scroll.Y = v.layout.page(3).Y
+		v.setScroll(v.scrollX, v.layout.page(3).Y)
+		v.redraw()
 		view.Frame()
 		apply()
 		view.Frame()
@@ -269,7 +278,8 @@ func TestRefreshRendersVisiblePages(t *testing.T) {
 	first, last := v.visiblePages()
 	assertVisibleFrames(t, v, first, last)
 
-	v.scroll.Y = v.layout.page(4).Y
+	v.setScroll(v.scrollX, v.layout.page(4).Y)
+	v.redraw()
 	view.Frame()
 	if v.anchor().Page < 2 {
 		t.Fatal("the test viewport did not reach the pages about to be removed")
@@ -283,15 +293,16 @@ func TestRefreshWaitsForParentLayout(t *testing.T) {
 	updates := make(chan func(), 12)
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 	t.Cleanup(func() { v.Close(); <-v.Done() })
-	expanded := false
-	view := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			if !expanded {
-				ui.Box(c).Height(520).Shrink(0)
-			}
-			v.View(c.Key("pdf"), expanded)
+	expanded := ui.NewSignal(false)
+	view := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Show(func() bool { return !expanded.Get() }, func() {
+				ui.Box().Style(s.Height(520), s.NoShrink(true))
+			})
+			v.View()
 		})
 	}, 500, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	data := bytes.ReplaceAll(samplePDF(4), []byte("[0 0 300 430]"), []byte("[0 0 500 280]"))
 	old := v.LoadBytes(t.Context(), data, OpenDocument)
@@ -300,7 +311,7 @@ func TestRefreshWaitsForParentLayout(t *testing.T) {
 	id := v.LoadBytes(t.Context(), changed, RefreshDocument)
 	select {
 	case apply := <-updates:
-		expanded = true
+		expanded.Set(true)
 		apply()
 		view.Frame()
 	case <-time.After(5 * time.Second):
@@ -368,7 +379,7 @@ func TestMissingVisibleBitmapsTakePriorityOverTiles(t *testing.T) {
 		},
 	}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
-	v.scroll.Y = v.layout.page(1).Y
+	v.setScroll(v.scrollX, v.layout.page(1).Y)
 	first, last := v.visiblePages()
 	v.requestVisible(first, last)
 	visible := last - first + 1
@@ -396,13 +407,13 @@ func TestDirectionalPrefetchAndTileReuse(t *testing.T) {
 		pages: []pageSize{{Width: 600, Height: 800}, {Width: 600, Height: 800}, {Width: 600, Height: 800}},
 	}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
-	v.scroll.Y = v.layout.page(1).Y + 30
+	v.setScroll(v.scrollX, v.layout.page(1).Y+30)
 	first, last := v.visiblePages()
 	v.requestVisible(first, last)
 	if got := v.wanted[len(v.wanted)-1].Page; first != 1 || last != 1 || got != 2 {
 		t.Fatalf("downward prefetch = %d, visible = %d..%d", got, first, last)
 	}
-	v.scroll.Y -= 15
+	v.setScroll(v.scrollX, v.scrollY-15)
 	v.requestVisible(first, last)
 	if got := v.wanted[len(v.wanted)-1].Page; got != 0 {
 		t.Fatalf("upward prefetch = %d, want 0", got)
@@ -412,12 +423,12 @@ func TestDirectionalPrefetchAndTileReuse(t *testing.T) {
 	if !v.applyRasterResult(key, frame, nil) || v.tileBytes != key.Tile.Dx()*key.Tile.Dy()*4 {
 		t.Fatal("visible tile was not cached with its region size")
 	}
-	v.scroll.X = 270
+	v.setScroll(270, v.scrollY)
 	v.requestVisible(first, last)
 	if slices.Contains(v.tileKeys, key) || v.tiles[key].frame != frame {
 		t.Fatal("expected the tile just outside the viewport to stay cached")
 	}
-	v.scroll.X = 0
+	v.setScroll(0, v.scrollY)
 	v.requestVisible(first, last)
 	if !slices.Contains(v.tileKeys, key) || slices.Contains(v.wanted, key) {
 		t.Fatal("returning to the cached tile requested another raster")
@@ -432,7 +443,7 @@ func TestDirectionalPrefetchAndTileReuse(t *testing.T) {
 	if !slices.Contains(v.tileKeys, key) || slices.Contains(v.wanted, key) {
 		t.Fatal("returning to the original zoom requested another raster")
 	}
-	v.scroll.X = 560
+	v.setScroll(560, v.scrollY)
 	v.requestVisible(first, last)
 	if v.tiles[key].frame != nil || v.tileBytes != 0 {
 		t.Fatal("tile beyond the one-tile margin was retained")
@@ -478,13 +489,15 @@ func TestAdjacentTilesFillTheirLayoutBoxes(t *testing.T) {
 	// At 2x, a centered aspect-fit image leaves a device pixel between
 	// these tiles when their destination aspect ratio is slightly different.
 	bounds := ui.Rect{X: 10.140625, Y: 8, W: 500, H: 499.55}
-	view := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Background(ui.RGBA(0, 0, 0, 1)).Children(func() {
-			ui.Box(c).Absolute().Left(bounds.X).Top(bounds.Y).Size(bounds.W, bounds.H).Clip().Children(func() {
-				v.tileViews(c, 0, bounds, v.tileKeys)
-			})
+	view := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(0, 0, 0, 1))).Children(func() {
+			ui.Box().Style(s.Position(s.Absolute), s.Left(bounds.X), s.Top(bounds.Y), s.Width(bounds.W), s.Height(bounds.H), s.Overflow(s.Clip)).
+				Draw(func(p *ui.Painter, r ui.Rect) {
+					v.paintTiles(p, r, 0, v.tileKeys)
+				})
 		})
 	}, 610, 330)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.SetScale(2)
 	view.Frame()
 	img := view.Image()
@@ -552,14 +565,28 @@ func await(t *testing.T, updates <-chan func(), view *ui.Tester, until func() bo
 	}
 }
 
-func newTestView(t *testing.T, width, height int) (*Viewer, *ui.Tester, <-chan func()) {
+func newTestView(t *testing.T, width, height float32) (*Viewer, *ui.Tester, <-chan func()) {
 	t.Helper()
 	updates := make(chan func(), 12)
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 	t.Cleanup(func() { v.Close(); <-v.Done() })
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, width, height)
+	view := ui.NewTester(func() { v.View() }, width, height)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	return v, view, updates
+}
+
+func assertCleanTester(t *testing.T, view *ui.Tester) {
+	t.Helper()
+	if u := view.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if w := view.OwnedWrites(); len(w) > 0 {
+		t.Errorf("owned signal writes: %v", w)
+	}
+	if s := view.StaticEffects(); len(s) > 0 {
+		t.Errorf("static effects: %v", s)
+	}
 }
 
 func testEngine(t *testing.T) func() (*engine, error) {
@@ -631,10 +658,12 @@ func TestRasterErrorFollowsViewportDemand(t *testing.T) {
 	v := &Viewer{width: 500, height: 300, zoom: 1, scale: 2, document: 1, cache: make(map[int]cachedPage), worker: &worker{wake: make(chan struct{}, 1)}}
 	v.pages = []pageSize{{Width: 400, Height: 600}}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 500, 300)
+	view := ui.NewTester(func() { v.View() }, 500, 300)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	key := v.layout.rasterKey(v.document, 0, render.FullPageResolution(v.scale))
 	v.cache[0] = cachedPage{failed: key, err: fmt.Errorf("obsolete resolution failed")}
+	v.redraw()
 	view.Frame()
 	if _, shown := view.Find("obsolete resolution failed"); !shown || v.State().Render != RenderFailed {
 		t.Fatal("the current raster error must be visible in both state and view")
@@ -646,5 +675,263 @@ func TestRasterErrorFollowsViewportDemand(t *testing.T) {
 	}
 	if _, shown := view.Find("obsolete resolution failed"); shown {
 		t.Fatal("the view still shows the obsolete raster error")
+	}
+}
+
+func TestViewportGrowAndSidebarCollapseUpdatesLayout(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	showSidebar := ui.NewSignal(true)
+	view := ui.NewTester(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Show(showSidebar.Get, func() {
+				ui.Box().Style(s.Width(180), s.Height(s.Fill), s.NoShrink(true))
+			})
+			ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+				v.View()
+			})
+		})
+	}, 600, 500)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.LoadBytes(t.Context(), samplePDF(2), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
+	if v.width != 420 {
+		t.Fatalf("initial viewport width = %g, want 420", v.width)
+	}
+	showSidebar.Set(false)
+	view.Frame()
+	if v.width != 600 || v.layout.Width < 550 {
+		t.Fatalf("viewport did not expand on sidebar collapse: width=%g layoutWidth=%g", v.width, v.layout.Width)
+	}
+	view.Resize(840, 500)
+	view.Frame()
+	if v.width != 840 || v.layout.Width < 790 {
+		t.Fatalf("viewport did not expand on window grow: width=%g layoutWidth=%g", v.width, v.layout.Width)
+	}
+}
+
+func TestDynamicRemountKeepsViewerActive(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	slot := ui.NewSignal(0)
+	view := ui.NewTester(func() {
+		ui.Dynamic(func() {
+			_ = slot.Get()
+			v.View()
+		})
+	}, 500, 400)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.LoadBytes(t.Context(), samplePDF(3), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
+	slot.Set(1)
+	view.Frame()
+	if !v.mounted || !v.scrollEl.Valid() || len(v.pageNodes) == 0 {
+		t.Fatalf("overlapping dynamic remount deactivated viewer: mounted=%t valid=%t pages=%d", v.mounted, v.scrollEl.Valid(), len(v.pageNodes))
+	}
+	view.Resize(700, 400)
+	view.Frame()
+	if v.width != 700 {
+		t.Fatalf("remounted viewer did not resize: width=%g", v.width)
+	}
+}
+
+func TestRemountPreservesScrollAndSelectedPage(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	visible := ui.NewSignal(true)
+	view := ui.NewTester(func() {
+		ui.Show(visible.Get, func() { v.View() })
+	}, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.LoadBytes(t.Context(), samplePDF(5), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().PageCount == 5 })
+	if !v.GoToPage(5) || v.State().Page != 5 {
+		t.Fatalf("GoToPage(5) failed: %+v", v.State())
+	}
+	view.Frame()
+	savedY := v.scrollY
+	if savedY <= 0 {
+		t.Fatalf("expected non-zero scrollY for last page, got %g", savedY)
+	}
+	visible.Set(false)
+	view.Frame()
+	visible.Set(true)
+	view.Frame()
+	if v.State().Page != 5 || v.scrollY != savedY {
+		t.Fatalf("remount reset page/scroll: got page=%d scrollY=%g, want page=5 scrollY=%g", v.State().Page, v.scrollY, savedY)
+	}
+}
+
+func TestEditCopyCommand(t *testing.T) {
+	v, view, updates := newTestView(t, 420, 360)
+	v.LoadBytes(t.Context(), samplePDF(2), OpenDocument)
+	await(t, updates, view, func() bool { return v.metadata[0].data != nil && v.cache[0].frame != nil })
+	visible, ok := view.Find("Page 1")
+	if !ok {
+		t.Fatal("first page semantics were not created")
+	}
+	view.ClickAt(ui.Point{X: visible.X + 20, Y: visible.Y + 20})
+	if view.Command("copy") {
+		t.Fatal("copy command succeeded with no selection")
+	}
+	data := v.metadata[0].data
+	page := v.layout.page(0)
+	begin, end := data.Chars[0], data.Chars[len(data.Chars)-1]
+	x1, y1 := visible.X+(begin.X+begin.W/2)*page.W, visible.Y+(begin.Y+begin.H/2)*page.H
+	x2, y2 := visible.X+(end.X+end.W/2)*page.W, visible.Y+(end.Y+end.H/2)*page.H
+	view.Press(ui.Point{X: x1, Y: y1}, 0)
+	view.MoveTo(ui.Point{X: x2, Y: y2})
+	view.Release(ui.Point{X: x2, Y: y2})
+	view.SetClipboard("")
+	if !view.Command("copy") {
+		t.Fatal("copy command was rejected while text was selected")
+	}
+	await(t, updates, view, func() bool { return view.Clipboard() == "Hello PDF" })
+}
+
+func TestPointerIgnoredWithoutRenderedFrame(t *testing.T) {
+	clicked := false
+	v := newViewer(func(fn func()) {}, testEngine(t))
+	v.options.OnLink = func(string) { clicked = true }
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	view := ui.NewTester(func() { v.View() }, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.document, v.pages = 1, []pageSize{{Width: 300, Height: 430}}
+	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
+	v.metadata = map[int]cachedGeometry{
+		0: {data: &geometry{
+			Text:  "Hello",
+			Chars: []pdfium.Rect{{X: 0.2, Y: 0.2, W: 0.1, H: 0.1}, {X: 0.4, Y: 0.2, W: 0.1, H: 0.1}},
+			Links: []pageLink{{Bounds: pdfium.Rect{X: 0.2, Y: 0.2, W: 0.4, H: 0.2}, URL: "https://example.com/"}},
+		}},
+	}
+	v.redraw()
+	view.Frame()
+	page := v.layout.page(0)
+	view.Press(ui.Point{X: page.X + 0.25*page.W, Y: page.Y + 0.25*page.H}, 0)
+	view.MoveTo(ui.Point{X: page.X + 0.45*page.W, Y: page.Y + 0.25*page.H})
+	view.Release(ui.Point{X: page.X + 0.45*page.W, Y: page.Y + 0.25*page.H})
+	view.ClickAt(ui.Point{X: page.X + 0.3*page.W, Y: page.Y + 0.3*page.H})
+	if clicked || v.hasSelection {
+		t.Fatalf("pointer acted without a rendered frame: clicked=%t hasSelection=%t", clicked, v.hasSelection)
+	}
+}
+
+func TestCloseAtOriginClearsMountedNodes(t *testing.T) {
+	v, view, updates := newTestView(t, 420, 360)
+	v.LoadBytes(t.Context(), samplePDF(2), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
+	if len(v.pageNodes) == 0 || v.contentW.Peek() == 0 {
+		t.Fatal("expected mounted pages before Close")
+	}
+	v.Close()
+	view.Frame()
+	if len(v.pageNodes) != 0 || v.contentW.Peek() != 0 || v.contentH.Peek() != 0 {
+		t.Fatalf("Close at origin left stale UI state: pages=%d size=(%g,%g)", len(v.pageNodes), v.contentW.Peek(), v.contentH.Peek())
+	}
+}
+
+func TestScrollUpKeepsAscendingPageOrder(t *testing.T) {
+	stream := "BT /F1 22 Tf 85 380 Td (Hello PDF) Tj ET\n"
+	data := encodePDF([]string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Count 2 /Kids [5 0 R 6 0 R] >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream), stream),
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 430] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R /Annots [7 0 R] >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 430] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R /Annots [8 0 R] >>",
+		"<< /Type /Annot /Subtype /Link /Rect [80 325 180 355] /A << /S /URI /URI (https://example.com/1) >> >>",
+		"<< /Type /Annot /Subtype /Link /Rect [80 325 180 355] /A << /S /URI /URI (https://example.com/2) >> >>",
+	})
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	v.options.OnLink = func(string) {}
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	view := ui.NewTester(func() { v.View() }, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.LoadBytes(t.Context(), data, OpenDocument)
+	await(t, updates, view, func() bool { return v.State().PageCount == 2 })
+	v.GoToPage(2)
+	view.Frame()
+	await(t, updates, view, func() bool { return v.metadata[1].data != nil && v.cache[1].frame != nil })
+	v.GoToPage(1)
+	view.Frame()
+	await(t, updates, view, func() bool {
+		return v.metadata[0].data != nil && v.cache[0].frame != nil &&
+			v.metadata[1].data != nil && v.cache[1].frame != nil
+	})
+	v.setZoom(0.45, 0, 0)
+	v.redraw()
+	view.Frame()
+	v.scrollEl.Focus()
+	view.Key(0, ui.KeyTab)
+	if v.focusedLink.page != 0 {
+		t.Fatalf("first Tab focused page %d link, want page 0 before page 1", v.focusedLink.page)
+	}
+	view.Key(0, ui.KeyTab)
+	if v.focusedLink.page != 1 {
+		t.Fatalf("second Tab focused page %d link, want page 1", v.focusedLink.page)
+	}
+}
+
+func TestOuterScrollDoesNotAffectViewerScroll(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	outer := ui.NewScrollState()
+	view := ui.NewTester(func() {
+		ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).TrackScroll(outer).Children(func() {
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(360)).Children(func() { v.View() })
+				ui.Box().Style(s.Width(s.Fill), s.Height(600))
+			})
+		})
+	}, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	v.LoadBytes(t.Context(), samplePDF(4), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().Render == RenderReady })
+	outer.ScrollTo(0, 140)
+	view.Frame()
+	if v.scrollY != 0 || v.State().Page != 1 {
+		t.Fatalf("outer scroll leaked into viewer: scrollY=%g page=%d", v.scrollY, v.State().Page)
+	}
+}
+
+func TestContextMenuEmptyPassthroughAndRevokedOpenExternal(t *testing.T) {
+	updates := make(chan func(), 12)
+	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
+	allow, hostClicked, externalClicked := true, 0, 0
+	v.options.CanOpenExternal = func() bool { return allow }
+	v.options.OpenExternal = func() { externalClicked++ }
+	t.Cleanup(func() { v.Close(); <-v.Done() })
+	view := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
+			ContextMenu(func(m *ui.Menu) { m.Item("Host action").OnClick(func() { hostClicked++ }) }).
+			Children(func() { v.View() })
+	}, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	view.RightClickAt(ui.Point{X: 100, Y: 100})
+	if err := view.ChooseMenuItem("Host action"); err != nil || hostClicked != 1 {
+		t.Fatalf("empty viewer swallowed host menu: err=%v clicks=%d", err, hostClicked)
+	}
+	v.LoadBytes(t.Context(), samplePDF(2), OpenDocument)
+	await(t, updates, view, func() bool { return v.State().PageCount == 2 })
+	view.RightClickAt(ui.Point{X: 100, Y: 100})
+	allow = false
+	if err := view.ChooseMenuItem("Open in default app"); err != nil {
+		t.Fatalf("menu item missing: %v", err)
+	}
+	if externalClicked != 0 {
+		t.Fatalf("revoked OpenExternal still ran (%d times)", externalClicked)
 	}
 }

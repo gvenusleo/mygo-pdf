@@ -19,7 +19,7 @@ The public package uses the three internal packages. `internal/layout` and `inte
 
 ## Window and worker
 
-Each viewer belongs to one window. The UI thread owns the viewport, current generation, caches and callbacks. View builds submit demand for the current viewport. The worker reads the document and renders pixels off the UI thread, then publishes results through `Window.Update`. The UI checks the request or displayed generation and, for rendering, the current raster demand before applying the result. `OnChange` runs after state is committed, and a callback can clear, close or reload the viewer.
+Each viewer belongs to one window. The UI thread owns the viewport, current generation, caches and callbacks. Viewport layout and placement submit demand for the current viewport. The worker reads the document and renders pixels off the UI thread, then publishes results through `Window.Update`. The UI checks the request or displayed generation and, for rendering, the current raster demand before applying the result. `OnChange` runs after state is committed, and a callback can clear, close or reload the viewer.
 
 A refresh prepares the visible pages of a candidate document before replacing the displayed layout and bitmaps together. A previously measured view checks its current geometry before committing a refresh. An unsuccessful refresh retains the displayed document. For an explicit page selection, the reported page remains selected until the vertical scroll offset changes. The viewport center then determines the page, with the nearest page selected when the center falls in a gap.
 

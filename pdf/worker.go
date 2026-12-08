@@ -331,6 +331,7 @@ func (v *Viewer) publishLoad(job *loadJob, doc *document, plan loadPlan, frames 
 					reply <- loadReply{}
 				}
 			}
+			v.syncView()
 			return
 		}
 		reply <- v.applyLoad(job, doc, plan, frames, err)

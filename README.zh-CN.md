@@ -34,8 +34,8 @@ if err != nil {
 }
 viewer.LoadBytes(ctx, data, pdf.OpenDocument)
 
-// In the window's ui.View callback:
-viewer.View(c.Key("pdf"), nil)
+// 在窗口的 ui.View 回调中：
+viewer.View()
 ```
 
 用 `mygo dev` 运行宿主应用，或用 `mygo build` 打包，MyGo 会一并准备 PDFium 和许可证声明。[接入指南](docs/zh-CN/usage.md)说明如何给现有应用添加依赖、嵌入查看器、关闭文件、刷新和重试密码。

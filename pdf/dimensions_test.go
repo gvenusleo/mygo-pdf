@@ -28,7 +28,7 @@ func TestDistantPageSizeAndRefreshAnchor(t *testing.T) {
 		t.Fatalf("target used estimated or uncropped dimensions: %+v", size)
 	}
 	v.SetZoom(2)
-	v.scroll.Y = float32(v.layout.Top(9_998)) + 30
+	v.setScroll(v.scrollX, float32(v.layout.Top(9_998))+30)
 	before := v.centerAnchor()
 	key := geometryKey{document: id, page: 5_000}
 	if !v.finishSize(key, pageSize{Width: 720, Height: 380}, nil) {
