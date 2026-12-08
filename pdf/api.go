@@ -102,7 +102,7 @@ func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
 	v.options = options
 	v.invalidate = win.Invalidate
 	update := func() {
-		if v.setScale(mygo.Screen.DisplayMatching(win.Bounds()).ScaleFactor) {
+		if !v.closed && v.setScale(mygo.Screen.DisplayMatching(win.Bounds()).ScaleFactor) {
 			v.redraw()
 		}
 	}
@@ -115,7 +115,10 @@ func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
 		offResize()
 		offClose()
 	}
-	update()
+	// Do not call win.Bounds synchronously here: MyGo's Window.Bounds settles window
+	// presentation and mounts ui.View before NewViewer returns to its caller.
+	v.setScale(mygo.Screen.PrimaryDisplay().ScaleFactor)
+	win.Update(update)
 	return v, nil
 }
 
