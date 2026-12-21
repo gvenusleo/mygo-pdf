@@ -2,6 +2,7 @@ package render
 
 import (
 	"image"
+	"math"
 	"testing"
 )
 
@@ -24,5 +25,26 @@ func TestPageResolution(t *testing.T) {
 				t.Errorf("raster size = %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestTileCacheBudget(t *testing.T) {
+	if got := TileCacheBudget(900, 700, 2); got != TileBudget {
+		t.Fatalf("small 2x viewport budget = %d, want floor %d", got, TileBudget)
+	}
+	if got := TileCacheBudget(1920, 1080, 2); got <= TileBudget || got >= MaxTileBudget {
+		t.Fatalf("1080p 2x viewport budget = %d, want between %d and %d", got, TileBudget, MaxTileBudget)
+	}
+	if got := TileCacheBudget(2560, 1440, 2); got != MaxTileBudget {
+		t.Fatalf("5K 2x viewport budget = %d, want cap %d", got, MaxTileBudget)
+	}
+	if got := TileCacheBudget(1e9, 1e9, 2); got != MaxTileBudget {
+		t.Fatalf("huge viewport budget = %d, want cap %d", got, MaxTileBudget)
+	}
+	if got := TileCacheBudget(float32(math.NaN()), 700, 2); got != TileBudget {
+		t.Fatalf("NaN viewport budget = %d, want floor %d", got, TileBudget)
+	}
+	if got := TileCacheBudget(float32(math.Inf(1)), 700, 2); got != TileBudget {
+		t.Fatalf("+Inf viewport budget = %d, want floor %d", got, TileBudget)
 	}
 }

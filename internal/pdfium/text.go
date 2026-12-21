@@ -77,11 +77,13 @@ func (e *Engine) ReadGeometry(ctx context.Context, doc *Document, index int) (ge
 			geometry, err = nil, readErr
 		}
 	}()
-	page := e.loadPage(doc.handle, int32(index))
+	page, releasePage := e.acquirePage(doc, index)
 	if page == 0 {
 		return nil, fmt.Errorf("cannot read PDF page %d", index+1)
 	}
-	defer e.closePage(page)
+	defer func() {
+		releasePage(err == nil && ctx.Err() == nil && (doc.source == nil || doc.source.err == nil))
+	}()
 	f := &Geometry{}
 	f.Links = e.annotations(ctx, doc, page)
 	text := e.loadText(page)

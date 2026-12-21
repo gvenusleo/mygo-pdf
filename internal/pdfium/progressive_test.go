@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"os"
 	"path/filepath"
@@ -174,5 +175,64 @@ func TestProgressiveMatchesSynchronousPDFium(t *testing.T) {
 	}
 	if pauses == 0 || resumes == 0 {
 		t.Fatalf("real PDFium did not take the forced pause, pauses=%d resumes=%d", pauses, resumes)
+	}
+}
+
+func TestPageHandleReuseAndCloseOrder(t *testing.T) {
+	var loads, closes int
+	var events []string
+	var nextHandle uintptr = 100
+	e := &Engine{
+		loadPage: func(_ uintptr, index int32) uintptr {
+			loads++
+			nextHandle++
+			events = append(events, fmt.Sprintf("load:%d:%d", index, nextHandle))
+			return nextHandle
+		},
+		closePage: func(handle uintptr) {
+			closes++
+			events = append(events, fmt.Sprintf("closePage:%d", handle))
+		},
+		closeDocument: func(uintptr) {
+			events = append(events, "closeDoc")
+		},
+	}
+	doc := &Document{handle: 1}
+	mu.Lock()
+	p1, rel1 := e.acquirePage(doc, 0)
+	rel1(true)
+	p2, rel2 := e.acquirePage(doc, 0)
+	if p1 == 0 || p1 != p2 || loads != 1 {
+		mu.Unlock()
+		t.Fatalf("same-page acquire did not reuse handle: p1=%d p2=%d loads=%d", p1, p2, loads)
+	}
+	// Concurrent acquire while the cached page is in use must load and close independently.
+	p3, rel3 := e.acquirePage(doc, 0)
+	rel3(true)
+	rel2(true)
+	if p3 == p1 || loads != 2 || closes != 1 || events[len(events)-1] != fmt.Sprintf("closePage:%d", p3) {
+		mu.Unlock()
+		t.Fatalf("nested acquire did not isolate and close p3: p1=%d p3=%d events=%v", p1, p3, events)
+	}
+	// Error release (keep=false) must immediately evict and close the cached handle.
+	_, relErr := e.acquirePage(doc, 0)
+	relErr(false)
+	if doc.cachedPage != 0 || closes != 2 || events[len(events)-1] != fmt.Sprintf("closePage:%d", p1) {
+		mu.Unlock()
+		t.Fatalf("error release did not evict cached page: cached=%d events=%v", doc.cachedPage, events)
+	}
+	p4, rel4 := e.acquirePage(doc, 1)
+	rel4(true)
+	mu.Unlock()
+
+	e.Close(doc)
+	if doc.cachedPage != 0 || doc.cachedPageInUse {
+		t.Fatalf("Close did not clear cached page state: handle=%d inUse=%t", doc.cachedPage, doc.cachedPageInUse)
+	}
+	if closes != loads {
+		t.Fatalf("page handle leak/double-close: loads=%d closes=%d events=%v", loads, closes, events)
+	}
+	if len(events) < 2 || events[len(events)-2] != fmt.Sprintf("closePage:%d", p4) || events[len(events)-1] != "closeDoc" {
+		t.Fatalf("Close did not release cached page before document: %v", events)
 	}
 }

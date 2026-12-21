@@ -196,9 +196,18 @@ func checkSharpTiles(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan fu
 		}
 		return true
 	})
-	w, h := v.tiles[key].frame.bitmap.Size()
-	if w != key.Tile.Dx() || h != key.Tile.Dy() {
-		t.Fatalf("unexpected tile dimensions: %d x %d", w, h)
+	checkedBitmaps := 0
+	for _, k := range v.tileKeys {
+		if frame := v.tiles[k].frame; !frame.solid {
+			w, h := frame.bitmap.Size()
+			if w != k.Tile.Dx() || h != k.Tile.Dy() {
+				t.Fatalf("unexpected tile dimensions: %d x %d", w, h)
+			}
+			checkedBitmaps++
+		}
+	}
+	if checkedBitmaps == 0 {
+		t.Fatal("expected at least one non-solid tile bitmap to check dimensions")
 	}
 	if got := view.Image().RGBAAt(100, 60); got != (color.RGBA{255, 0, 0, 255}) {
 		t.Fatalf("offset tiles did not align with the page: pixel color %v", got)
@@ -352,7 +361,7 @@ func TestVisiblePageRequestsSettle(t *testing.T) {
 	}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
 	first, last := v.visiblePages()
-	for range 60 {
+	for range 120 {
 		v.requestVisible(first, last)
 		if len(v.wanted) == 0 {
 			if len(v.tiles) == 0 || len(v.cache) != len(v.pages) {

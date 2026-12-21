@@ -8,12 +8,32 @@ import (
 const (
 	BitmapBudget     = 24 << 20
 	TileBudget       = 40 << 20
+	MaxTileBudget    = 128 << 20
 	MetadataBudget   = 8 << 20
 	PageMetadata     = 1 << 20
 	maxPagePixels    = 4_000_000
 	maxPreviewPixels = 1_000_000
 	maxSide          = 4096
 )
+
+// TileCacheBudget returns the tile cache budget for a viewport of width x height
+// DIPs at raster scale. Small viewports keep the baseline TileBudget floor, while
+// large high-DPI windows scale up to MaxTileBudget so tiles stay at native
+// display resolution instead of downsampling.
+func TileCacheBudget(width, height float32, scale float64) int {
+	w, h := float64(width), float64(height)
+	if !(w > 0 && h > 0 && scale > 0) || math.IsInf(w, 0) || math.IsInf(h, 0) || math.IsInf(scale, 0) {
+		return TileBudget
+	}
+	want := w * h * scale * scale * 4 * 2.5
+	if want >= float64(MaxTileBudget) {
+		return MaxTileBudget
+	}
+	if want <= float64(TileBudget) {
+		return TileBudget
+	}
+	return int(math.Ceil(want))
+}
 
 // PageSize holds the page dimensions in PDF points before viewer rotation.
 type PageSize struct{ Width, Height float32 }
@@ -68,13 +88,13 @@ func (resolution PageResolution) Size(width, height float32) image.Point {
 
 func rasterSize(width, height float64, pixelLimit int) image.Point {
 	factor := min(1, maxSide/max(width, height), math.Sqrt(float64(pixelLimit)/(width*height)))
-	w := max(1, int(width*factor))
-	h := max(1, int(height*factor))
+	w := max(1, int(math.Round(width*factor)))
+	h := max(1, int(math.Round(height*factor)))
 	if w*h > pixelLimit {
 		if w > h {
-			w = pixelLimit / h
+			w = max(1, pixelLimit/h)
 		} else {
-			h = pixelLimit / w
+			h = max(1, pixelLimit/w)
 		}
 	}
 	return image.Pt(w, h)

@@ -297,7 +297,9 @@ func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 		v.updatePageTilePreviews(i, r, frame, demand)
 		node.el.Place(r.X, r.Y, r.W, r.H)
 		v.reconcilePageError(node, i, r, frame, demand)
-		v.reconcilePageSemantics(node, doc, i, r, frame, data)
+		if !v.zoomGesture.active() || node.el.FocusWithin() {
+			v.reconcilePageSemantics(node, doc, i, r, frame, data)
+		}
 		state := v.buildPagePaintState(doc, i, r, frame, data, demand)
 		if !node.hasPainted || node.painted != state {
 			node.painted, node.hasPainted = state, true
@@ -562,16 +564,31 @@ func (v *Viewer) tileGridCoversViewport(bounds ui.Rect, size image.Point, keys [
 
 func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rasterKey) {
 	for _, key := range keys {
-		if key.Page != page || v.tiles[key].frame == nil {
+		frame := v.tiles[key].frame
+		if key.Page != page || frame == nil {
 			continue
 		}
 		x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
-		left, top := float32(key.Tile.Min.X)*x, float32(key.Tile.Min.Y)*y
-		width, height := float32(key.Tile.Max.X)*x-left, float32(key.Tile.Max.Y)*y-top
-		// Use the page's tile grid even when its aspect differs slightly from the raster grid.
-		dst := ui.Rect{X: bounds.X + left, Y: bounds.Y + top, W: width, H: height}
-		p.Image(v.tiles[key].frame.bitmap, dst, ui.FillBox)
+		// Snap shared tile boundaries to the device pixel grid so adjacent tiles
+		// neither seam nor blur through sub-pixel resampling.
+		x0 := snapToDevicePixel(bounds.X+float32(key.Tile.Min.X)*x, v.scale)
+		y0 := snapToDevicePixel(bounds.Y+float32(key.Tile.Min.Y)*y, v.scale)
+		x1 := snapToDevicePixel(bounds.X+float32(key.Tile.Max.X)*x, v.scale)
+		y1 := snapToDevicePixel(bounds.Y+float32(key.Tile.Max.Y)*y, v.scale)
+		dst := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+		if frame.solid {
+			p.Fill(dst, frame.solidColor, 0)
+			continue
+		}
+		p.Image(frame.bitmap, dst, ui.FillBox)
 	}
+}
+
+func snapToDevicePixel(v float32, scale float64) float32 {
+	if scale <= 0 {
+		return v
+	}
+	return float32(math.Floor(float64(v)*scale+0.5) / scale)
 }
 
 func (v *Viewer) paintSelectionHighlight(p *ui.Painter, page int, data *geometry, bounds ui.Rect) {

@@ -1,12 +1,14 @@
 package pdf
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"os"
 	"path/filepath"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 	"github.com/gvenusleo/mygo-pdf/internal/render"
@@ -41,9 +43,31 @@ type (
 )
 
 type pageFrame struct {
-	key    rasterKey
-	bitmap *ui.Bitmap
-	pixels *image.RGBA
+	key        rasterKey
+	bitmap     *ui.Bitmap
+	pixels     *image.RGBA
+	solid      bool
+	solidColor s.Color
+}
+
+// detectSolidRGBA reports whether every pixel in pix shares the same opaque RGBA
+// value. Matching tiles are painted as solid fills without allocating a GPU
+// texture or consuming tile cache bytes.
+func detectSolidRGBA(pix []byte) (s.Color, bool) {
+	if len(pix) < 4 || len(pix)%4 != 0 || pix[3] != 0xff {
+		return s.Color{}, false
+	}
+	// Compare at a 32-byte stride so SIMD memequal loads stay aligned on arm64 and amd64.
+	stride := min(32, len(pix))
+	for i := 4; i < stride; i += 4 {
+		if pix[i] != pix[0] || pix[i+1] != pix[1] || pix[i+2] != pix[2] || pix[i+3] != pix[3] {
+			return s.Color{}, false
+		}
+	}
+	if len(pix) > stride && !bytes.Equal(pix[stride:], pix[:len(pix)-stride]) {
+		return s.Color{}, false
+	}
+	return s.RGB(pix[0], pix[1], pix[2]), true
 }
 
 func resourceEngine(path string) (*engine, error) {
