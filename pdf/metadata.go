@@ -75,5 +75,6 @@ func (v *Viewer) finishMetadata(key geometryKey, data *geometry, err error) bool
 		delete(v.metadata, page)
 		v.metadataOrder = slices.Delete(v.metadataOrder, index, index+1)
 	}
+	v.redraw()
 	return true
 }

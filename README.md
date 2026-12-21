@@ -35,7 +35,7 @@ if err != nil {
 viewer.LoadBytes(ctx, data, pdf.OpenDocument)
 
 // In the window's ui.View callback:
-viewer.View(c.Key("pdf"), nil)
+viewer.View()
 ```
 
 Run the host with `mygo dev` or package it with `mygo build` so MyGo includes PDFium and its license notices. The [integration guide](docs/en/usage.md) shows how to add the package to an existing app and covers file ownership, refreshes and password retries.

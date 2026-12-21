@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/pdf"
 )
@@ -17,7 +18,9 @@ func (d *demo) openPath(path, password string) {
 	}
 	ctx, cancel := context.WithCancel(d.ctx)
 	d.openCancel = cancel
-	d.path, d.password, d.readErr = path, "", nil
+	d.path.Set(path)
+	d.password.Set("")
+	d.readErr.Set(nil)
 	d.readID++
 	id, window := d.readID, d.window
 	go func() {
@@ -30,7 +33,7 @@ func (d *demo) openPath(path, password string) {
 		if err != nil {
 			window.Update(func() {
 				if ctx.Err() == nil && d.readID == id {
-					d.readErr = err
+					d.readErr.Set(err)
 				}
 			})
 			return
@@ -60,28 +63,55 @@ func (d *demo) openPath(path, password string) {
 	}()
 }
 
-func (d *demo) loadStatus(c *ui.Context) {
-	if d.readErr != nil {
-		ui.Text(c.Key("open error"), d.readErr.Error()).Padding(6, chromeInset).TextColor(c.Theme().Danger).Wrap()
-		return
-	}
-	if d.path != "" && !d.status.Loading && errors.Is(d.status.Err, pdf.ErrPassword) {
-		ui.Row(c.Key("password")).AlignItems(ui.Center).Gap(6).Padding(6, chromeInset).Children(func() {
-			retry := func() { d.openPath(d.path, d.password) }
-			ui.TextInput(c.Key("password field"), &d.password).Password().Label("PDF password").Placeholder("PDF password").Height(controlSize).OnSubmit(retry)
-			ui.PrimaryButton(c.Key("unlock"), "Unlock").Height(controlSize).PaddingX(10).OnClick(retry)
-			ui.Button(c.Key("cancel"), "Cancel").Height(controlSize).PaddingX(10).OnClick(func() {
-				if d.openCancel != nil {
-					d.openCancel()
-					d.openCancel = nil
-				}
-				d.path, d.password = "", ""
-				d.viewer.Clear()
+type loadStatusState struct {
+	readErr      string
+	showPassword bool
+	loading      bool
+	loadErr      string
+}
+
+func (d *demo) loadStatus() {
+	status := ui.NewMemo(func() loadStatusState {
+		if err := d.readErr.Get(); err != nil {
+			return loadStatusState{readErr: err.Error()}
+		}
+		st := d.status.Get()
+		if d.path.Get() != "" && !st.Loading && errors.Is(st.Err, pdf.ErrPassword) {
+			return loadStatusState{showPassword: true}
+		}
+		if st.Loading {
+			return loadStatusState{loading: true}
+		}
+		if st.Err != nil {
+			return loadStatusState{loadErr: st.Err.Error()}
+		}
+		return loadStatusState{}
+	})
+	ui.Dynamic(func() {
+		st := status.Get()
+		switch {
+		case st.readErr != "":
+			ui.Text(st.readErr).Style(s.Padding(6, chromeInset), s.TextColor(s.Palette.Danger))
+		case st.showPassword:
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Padding(6, chromeInset)).Children(func() {
+				retry := func() { d.openPath(d.path.Peek(), d.password.Peek()) }
+				ui.TextInput(d.password).Password(true).Placeholder("PDF password").OnSubmit(retry).
+					Label("PDF password").Style(s.Height(controlSize))
+				ui.PrimaryButton("Unlock").Style(s.Height(controlSize), s.PaddingX(10)).OnClick(retry)
+				ui.Button("Cancel").Style(s.Height(controlSize), s.PaddingX(10)).OnClick(func() {
+					if d.openCancel != nil {
+						d.openCancel()
+						d.openCancel = nil
+					}
+					d.path.Set("")
+					d.password.Set("")
+					d.viewer.Clear()
+				})
 			})
-		})
-	} else if d.status.Loading {
-		ui.Text(c.Key("opening"), "Opening PDF…").Padding(6, chromeInset).TextColor(c.Theme().TextMuted)
-	} else if d.status.Err != nil {
-		ui.Text(c.Key("load error"), d.status.Err.Error()).Padding(6, chromeInset).TextColor(c.Theme().Danger).Wrap()
-	}
+		case st.loading:
+			ui.Text("Opening PDF…").Style(s.Padding(6, chromeInset), s.TextColor(s.Palette.TextMuted))
+		case st.loadErr != "":
+			ui.Text(st.loadErr).Style(s.Padding(6, chromeInset), s.TextColor(s.Palette.Danger))
+		}
+	})
 }

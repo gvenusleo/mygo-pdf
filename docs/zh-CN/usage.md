@@ -12,7 +12,7 @@ go get github.com/gvenusleo/mygo-pdf/pdf@latest
 
 ## 嵌入查看器
 
-在所属窗口的 UI 线程创建一次查看器，并将其保存在宿主的窗口状态中。下方示例接收宿主已取得的 PDF 字节。在应用初始化窗口时调用 `newPreview`，例如在 `App.WhenReady` 回调中调用。
+在所属窗口的 UI 线程创建一次查看器，并将其保存在宿主的窗口状态中。下方示例接收宿主已取得的 PDF 字节。请在主线程初始化窗口时调用 `newPreview`，例如在 `App.WhenReady` 回调中调用。`mygo.NewWindow` 与 `pdf.NewViewer` 都在主线程执行，且 `ui.View` 会在 `newPreview` 返回后再挂载。
 
 ```go
 import (
@@ -27,10 +27,8 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
     var viewer *pdf.Viewer
     window := mygo.NewWindow(mygo.WindowOptions{
         Title: "PDF Preview",
-        Content: ui.View(func(c *ui.Context) {
-            if viewer != nil {
-                viewer.View(c.Key("pdf"), nil)
-            }
+        Content: ui.View(func() {
+            viewer.View()
         }),
     })
     var err error
@@ -44,7 +42,7 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 }
 ```
 
-嵌入已有窗口时，将 `Viewer` 保存在该窗口的状态中，在对应的窗格内调用 `View`。`c.Key("pdf")` 为视图提供稳定标识。父布局固定时传 `nil`，宿主会调整窗格布局时传一个随布局变化的可比较值。
+嵌入已有窗口时，将 `Viewer` 保存在该窗口的状态中，在对应的窗格内调用 `View()`。查看器会自动跟踪父容器尺寸变化。
 
 ## 运行宿主应用
 

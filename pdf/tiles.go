@@ -43,8 +43,8 @@ func (v *Viewer) requestTiles(first, last int, all bool) []rasterKey {
 func (v *Viewer) tileDistanceFromZoomAnchor(key rasterKey) float64 {
 	page := v.layout.page(key.Page)
 	w, h := float64(page.W)/float64(key.Size.X), float64(page.H)/float64(key.Size.Y)
-	x := float64(v.scroll.X + v.zoomGesture.x - page.X)
-	y := float64(v.scroll.Y + v.zoomGesture.y - page.Y)
+	x := float64(v.scrollX + v.zoomGesture.x - page.X)
+	y := float64(v.scrollY + v.zoomGesture.y - page.Y)
 	dx := max(0, float64(key.Tile.Min.X)*w-x, x-float64(key.Tile.Max.X)*w)
 	dy := max(0, float64(key.Tile.Min.Y)*h-y, y-float64(key.Tile.Max.Y)*h)
 	return dx*dx + dy*dy
@@ -56,7 +56,7 @@ func (v *Viewer) tileDistance(key rasterKey) int {
 	}
 	page := v.layout.page(key.Page)
 	x, y := float64(key.Size.X)/float64(page.W), float64(key.Size.Y)/float64(page.H)
-	left, top := float64(v.scroll.X-page.X)*x, float64(v.scroll.Y-page.Y)*y
+	left, top := float64(v.scrollX-page.X)*x, float64(v.scrollY-page.Y)*y
 	right, bottom := left+float64(v.width)*x, top+float64(v.height)*y
 	distance := max(0, left-float64(key.Tile.Max.X), float64(key.Tile.Min.X)-right,
 		top-float64(key.Tile.Max.Y), float64(key.Tile.Min.Y)-bottom)
@@ -68,6 +68,7 @@ func (v *Viewer) removeTile(key rasterKey) {
 		v.tileBytes -= frame.frameBytes()
 	}
 	delete(v.tiles, key)
+	v.tileRev++
 }
 
 func (v *Viewer) tileKeysForPage(page int) []rasterKey {
@@ -154,9 +155,9 @@ func (v *Viewer) visibleTiles(first, last int, all bool) []rasterKey {
 
 func (v *Viewer) tileViewport(r ui.Rect, size image.Point) image.Rectangle {
 	x, y := float64(size.X)/float64(r.W), float64(size.Y)/float64(r.H)
-	left, top := max(0, int(float64(v.scroll.X-r.X)*x)), max(0, int(float64(v.scroll.Y-r.Y)*y))
-	right := min(size.X, int(math.Ceil(float64(v.scroll.X+v.width-r.X)*x)))
-	bottom := min(size.Y, int(math.Ceil(float64(v.scroll.Y+v.height-r.Y)*y)))
+	left, top := max(0, int(float64(v.scrollX-r.X)*x)), max(0, int(float64(v.scrollY-r.Y)*y))
+	right := min(size.X, int(math.Ceil(float64(v.scrollX+v.width-r.X)*x)))
+	bottom := min(size.Y, int(math.Ceil(float64(v.scrollY+v.height-r.Y)*y)))
 	if left >= right || top >= bottom {
 		return image.Rectangle{}
 	}

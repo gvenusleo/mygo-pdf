@@ -18,11 +18,11 @@ Write all project-authored material in English. This includes source comments, G
 - The public `pdf` package in `pdf/` owns the viewer API, MyGo view, input, UI-thread state, cache, and worker scheduling. `internal/layout` computes page geometry and viewport offsets without UI or FFI dependencies. `internal/pdfium` owns library loading, ABI bindings, native handles, rasterization, and text extraction. `internal/render` defines shared page dimensions, raster requests, and budgets.
 - `cmd/pdfium-resources` prepares test libraries and plugin release assets. `internal/pdfium/mygo-plugin.json` declares the released libraries and license notices alongside the package that loads them. `examples/viewer` demonstrates the public API. Core packages do not depend on the commands or example.
 - Explain constraints and reasons in comments. Organize files by responsibility and aim for functions of 60 lines or fewer.
-- Consult `use-modern-go` before editing Go and `mygo-maintenance` for MyGo UI or lifecycle changes when those skills are available. Read files before editing and keep changes scoped to the task.
+- Consult `use-modern-go` before editing Go and `mygo-skills` (`go tool mygo skills get maintenance`) for MyGo UI or lifecycle changes when those skills are available. Read files before editing and keep changes scoped to the task.
 
 ## Lifecycle and rendering
 
-- Read and write UI state on the window thread. Pass snapshots to workers and publish results through `Window.Update`. Use stable `c.Key` values. Keep state, handles, or services across builds. `ui.Element`, builder parts, and `*ui.Context` are scoped to view construction.
+- Read and write UI state on the window thread. Pass snapshots to workers and publish results through `Window.Update` or `Context.Post`. Keep UI state in signals or retained viewer fields; `ui.Element` lasts while mounted, and never call `ui.Current()` off the window thread.
 - `LoadBytes` takes ownership of immutable input. Keep its address pinned while PDFium can read it. `LoadReaderAt` borrows a stable source. The host may close it after the release channel closes. Release page and text handles before the document handle, then unpin bytes or release the reader. Serialize all PDFium calls within the process.
 - Check cancellation before starting a load. Before applying a result, check the request generation, document generation, and current viewport demand. Prepare the visible pages for a refresh, then replace the layout and images together.
 - Deliver `OnChange` after committing viewer state. Callback code may clear, close, or reload the viewer. `Close` is idempotent and returns immediately. `Done` signals that the worker has released the document. Wait for it off the UI thread.

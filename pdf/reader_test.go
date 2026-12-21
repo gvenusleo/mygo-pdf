@@ -50,7 +50,6 @@ func TestReaderAtLifetimeAndPrefetch(t *testing.T) {
 
 func TestReaderRefreshKeepsEveryVisibleFrame(t *testing.T) {
 	v, view, updates := newTestView(t, 420, 700)
-	v.setScale(2)
 	view.SetScale(2)
 	v.SetFit(FitPage)
 	data := bytes.ReplaceAll(samplePDF(5), []byte("300 430"), []byte("400 180"))

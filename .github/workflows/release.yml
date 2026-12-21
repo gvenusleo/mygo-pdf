@@ -62,7 +62,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
           MYGO_PDF_REQUIRE_INTEGRATION: '1'
-        run: go test -count=1 ./...
+        run: go test -tags=mygo_nowebview -count=1 ./...
 
   release-assets:
     name: Verify PDFium assets

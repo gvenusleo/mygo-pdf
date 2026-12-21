@@ -62,9 +62,9 @@ func (v *Viewer) pageRasterError(page int, demand pageRasterDemand) error {
 }
 
 func (v *Viewer) requestVisible(first, last int) pageRasterDemand {
-	if v.scroll.Y != v.lastScrollY {
-		v.scrollingUp = v.scroll.Y < v.lastScrollY
-		v.lastScrollY = v.scroll.Y
+	if v.scrollY != v.lastScrollY {
+		v.scrollingUp = v.scrollY < v.lastScrollY
+		v.lastScrollY = v.scrollY
 	}
 	next := v.prefetchPage(first, last)
 	v.requestDimensions(first, last, next)

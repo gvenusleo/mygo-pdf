@@ -33,7 +33,8 @@ func TestLoadNotificationsAllowReentrantOperations(t *testing.T) {
 		finished = true
 	})
 	first = v.LoadBytes(t.Context(), samplePDF(4), OpenDocument)
-	view := ui.NewTester(func(c *ui.Context) { v.View(c, nil) }, 420, 360)
+	view := ui.NewTester(func() { v.View() }, 420, 360)
+	t.Cleanup(func() { assertCleanTester(t, view) })
 	await(t, updates, view, func() bool { return finished })
 	select {
 	case <-v.Done():
@@ -54,12 +55,11 @@ func TestCancelQueuedDocumentPreservesDisplayedGeneration(t *testing.T) {
 			updates := make(chan func(), 12)
 			v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 			t.Cleanup(func() { v.Close(); <-v.Done() })
-			visible := true
-			view := ui.NewTester(func(c *ui.Context) {
-				if visible {
-					v.View(c, nil)
-				}
+			visible := ui.NewSignal(true)
+			view := ui.NewTester(func() {
+				ui.Show(visible.Get, func() { v.View() })
 			}, 420, 360)
+			t.Cleanup(func() { assertCleanTester(t, view) })
 			first := v.LoadBytes(t.Context(), samplePDF(4), OpenDocument)
 			await(t, updates, view, func() bool {
 				return v.State().DisplayedGeneration == first && len(v.wanted) == 0 && len(v.metadataWanted) == 0
@@ -70,7 +70,7 @@ func TestCancelQueuedDocumentPreservesDisplayedGeneration(t *testing.T) {
 			select {
 			case result := <-updates:
 				if tc.waitsForView {
-					visible = false
+					visible.Set(false)
 					result()
 					view.Frame()
 					if !v.State().Loading || v.State().DisplayedGeneration != first {
@@ -85,7 +85,7 @@ func TestCancelQueuedDocumentPreservesDisplayedGeneration(t *testing.T) {
 				t.Fatal("refresh result was not queued")
 			}
 			await(t, updates, view, func() bool { return !v.State().Loading })
-			visible = true
+			visible.Set(true)
 			view.Frame()
 			s := v.State()
 			if s.RequestGeneration != request || s.DisplayedGeneration != first || !errors.Is(s.Err, context.Canceled) {
@@ -119,7 +119,7 @@ func TestGoToPageWithMultipleVisiblePages(t *testing.T) {
 			}
 		}
 		if count == 10 {
-			view.Scroll(100, 100, 0, 400)
+			view.Scroll(ui.Point{X: 100, Y: 100}, 0, 400)
 			if got := v.State().Page; got != 3 {
 				t.Errorf("scrolling selected page %d, want 3 at the viewport center", got)
 			}
@@ -141,7 +141,7 @@ func TestViewerNavigationAndFit(t *testing.T) {
 	}
 	v.LoadBytes(t.Context(), samplePDF(3), OpenDocument)
 	await(t, updates, view, func() bool { return v.State().PageCount == 3 })
-	if v.State().Page != 1 || v.scroll.Y != 0 {
+	if v.State().Page != 1 || v.scrollY != 0 {
 		t.Fatalf("new document did not start on page one: %+v", v.State())
 	}
 }

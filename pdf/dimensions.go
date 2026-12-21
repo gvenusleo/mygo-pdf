@@ -71,7 +71,7 @@ func (v *Viewer) navigateWhenSized(page int, complete func(error)) {
 	} else if err := v.dimensionErrors[page]; err != nil {
 		complete(err)
 	} else {
-		v.pendingNavigation = &pendingNavigation{page: page, x: v.scroll.X, y: v.scroll.Y, complete: complete}
+		v.pendingNavigation = &pendingNavigation{page: page, x: v.scrollX, y: v.scrollY, complete: complete}
 		first, last := v.visiblePages()
 		v.requestDimensions(first, last, v.prefetchPage(first, last))
 	}
@@ -85,7 +85,7 @@ func (v *Viewer) requestDimensions(first, last, prefetch int) {
 	}
 	var wanted []int
 	if nav := v.pendingNavigation; nav != nil {
-		if nav.x != v.scroll.X || nav.y != v.scroll.Y {
+		if nav.x != v.scrollX || nav.y != v.scrollY {
 			v.pendingNavigation = nil
 		} else {
 			wanted = append(wanted, nav.page)
@@ -111,7 +111,7 @@ func (v *Viewer) finishSize(key geometryKey, size pageSize, err error) bool {
 		return true
 	}
 	nav := v.pendingNavigation
-	if nav != nil && (nav.x != v.scroll.X || nav.y != v.scroll.Y) {
+	if nav != nil && (nav.x != v.scrollX || nav.y != v.scrollY) {
 		v.pendingNavigation, nav = nil, nil
 	}
 	if err != nil {
@@ -129,7 +129,7 @@ func (v *Viewer) finishSize(key geometryKey, size pageSize, err error) bool {
 		v.applyDimension(g, key.page, size)
 	}
 	if nav != nil {
-		nav.x, nav.y = v.scroll.X, v.scroll.Y
+		nav.x, nav.y = v.scrollX, v.scrollY
 		if nav.page == key.page {
 			v.pendingNavigation = nil
 			nav.complete(err)
@@ -145,9 +145,9 @@ func (v *Viewer) applyDimension(g layout.Geometry, page int, size pageSize) {
 	v.layout = fitLayout(g, v.viewport())
 	v.restoreCenter(anchor)
 	if selected > 0 {
-		v.navigation = pageNavigation{selected, v.scroll.Y}
+		v.navigation = pageNavigation{selected, v.scrollY}
 	}
-	v.lastScrollY = v.scroll.Y
+	v.lastScrollY = v.scrollY
 }
 
 // The center's canonical page point survives geometry, fit, and rotation changes.
@@ -158,12 +158,12 @@ type viewportAnchor struct {
 }
 
 func (v *Viewer) centerAnchor() viewportAnchor {
-	anchor := v.layout.Anchor(v.scroll.Y + v.height/2)
+	anchor := v.layout.Anchor(v.scrollY + v.height/2)
 	if anchor.Page < 0 {
 		return viewportAnchor{Position: anchor}
 	}
 	r := v.layout.page(anchor.Page)
-	return viewportAnchor{anchor, pdfium.Point{X: (v.scroll.X + v.width/2 - r.X) / r.W, Y: anchor.Fraction}, v.layout.Rotation}
+	return viewportAnchor{anchor, pdfium.Point{X: (v.scrollX + v.width/2 - r.X) / r.W, Y: anchor.Fraction}, v.layout.Rotation}
 }
 
 func (v *Viewer) restoreCenter(anchor viewportAnchor) {
@@ -173,6 +173,8 @@ func (v *Viewer) restoreCenter(anchor viewportAnchor) {
 	page := v.layout.page(anchor.Page)
 	point := rotatedPoint(anchor.point, v.layout.Rotation-anchor.rotation)
 	anchor.Fraction = point.Y
-	v.scroll.X = max(0, min(page.X+point.X*page.W-v.width/2, v.layout.Width-v.width))
-	v.scroll.Y = max(0, min(v.layout.Offset(anchor.Position)-v.height/2, v.layout.Height-v.height))
+	v.setScroll(
+		max(0, min(page.X+point.X*page.W-v.width/2, v.layout.Width-v.width)),
+		max(0, min(v.layout.Offset(anchor.Position)-v.height/2, v.layout.Height-v.height)),
+	)
 }

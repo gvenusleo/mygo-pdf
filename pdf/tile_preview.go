@@ -13,6 +13,7 @@ func (v *Viewer) rememberTileGrid(page int, keys []rasterKey) {
 		v.tilePreviews = make(map[int][]rasterKey)
 	}
 	v.tilePreviews[page] = keys
+	v.tileRev++
 }
 
 // tileProjection uses a common device-pixel grid for both raster sizes.
@@ -23,8 +24,8 @@ type tileProjection struct {
 
 func (v *Viewer) projectTiles(bounds ui.Rect) tileProjection {
 	return tileProjection{
-		x: (float64(bounds.X) - float64(v.scroll.X)) * v.scale,
-		y: (float64(bounds.Y) - float64(v.scroll.Y)) * v.scale,
+		x: (float64(bounds.X) - float64(v.scrollX)) * v.scale,
+		y: (float64(bounds.Y) - float64(v.scrollY)) * v.scale,
 		w: float64(bounds.W) * v.scale,
 		h: float64(bounds.H) * v.scale,
 	}
@@ -42,20 +43,20 @@ func (v *Viewer) tileViewportPixels() image.Rectangle {
 	return image.Rect(0, 0, int(math.Round(float64(v.width)*v.scale)), int(math.Round(float64(v.height)*v.scale)))
 }
 
-func (v *Viewer) drawTilePreview(c *ui.Context, page int, bounds ui.Rect, frame *pageFrame, current []rasterKey) bool {
+func (v *Viewer) prepareTilePreview(page int, bounds ui.Rect, frame *pageFrame, current []rasterKey) ([]tileDraw, image.Point, float32, bool) {
 	previous := v.tilePreviews[page]
 	if len(previous) == 0 || len(current) > 0 && previous[0].Size == current[0].Size {
-		return false
+		return nil, image.Point{}, 0, false
 	}
 	size := previous[0].Size
 	if frame != nil && (frame.key.Rotation != v.rotation || frame.key.Size.X >= size.X && frame.key.Size.Y >= size.Y) {
-		return false
+		return nil, image.Point{}, 0, false
 	}
 	projection := v.projectTiles(bounds)
 	pageRect := projection.rect(image.Rect(0, 0, 1, 1), image.Pt(1, 1))
 	visible := pageRect.Intersect(v.tileViewportPixels())
 	if visible.Empty() {
-		return false
+		return nil, image.Point{}, 0, false
 	}
 	remaining := []image.Rectangle{visible}
 	var draws []tileDraw
@@ -71,19 +72,18 @@ func (v *Viewer) drawTilePreview(c *ui.Context, page int, bounds ui.Rect, frame 
 		}
 	}
 	if len(draws) == currentCount {
-		return false
+		return nil, image.Point{}, 0, false
 	}
 	if frame != nil {
 		draws, _ = addTileDraw(draws, remaining, frame, pageRect)
 	}
-	pixel := float32(1 / v.scale)
-	ui.Box(c.Key("tile preview")).Absolute().Left(0).Top(0).Size(bounds.W, bounds.H).PassThrough().AccessHidden(true).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			for _, draw := range draws {
-				draw.paint(p, r, pageRect.Min, pixel)
-			}
-		})
-	return true
+	return draws, pageRect.Min, float32(1 / v.scale), true
+}
+
+func paintTilePreview(p *ui.Painter, r ui.Rect, draws []tileDraw, origin image.Point, pixel float32) {
+	for _, draw := range draws {
+		draw.paint(p, r, origin, pixel)
+	}
 }
 
 func (v *Viewer) tilePreviewNeeded(key rasterKey) bool {
@@ -153,6 +153,5 @@ func (d tileDraw) paint(p *ui.Painter, bounds ui.Rect, origin image.Point, pixel
 	at := d.area.Min.Sub(origin)
 	p.ImageRegion(d.frame.bitmap,
 		ui.Rect{X: float32(offset.X) * x, Y: float32(offset.Y) * y, W: float32(d.area.Dx()) * x, H: float32(d.area.Dy()) * y},
-		ui.Rect{X: bounds.X + float32(at.X)*pixel, Y: bounds.Y + float32(at.Y)*pixel, W: float32(d.area.Dx()) * pixel, H: float32(d.area.Dy()) * pixel},
-		ui.ImageOptions{})
+		ui.Rect{X: bounds.X + float32(at.X)*pixel, Y: bounds.Y + float32(at.Y)*pixel, W: float32(d.area.Dx()) * pixel, H: float32(d.area.Dy()) * pixel})
 }

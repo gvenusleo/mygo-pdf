@@ -3,6 +3,8 @@ package pdf
 import (
 	"fmt"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestTextSelectionHighlightShape(t *testing.T) {
@@ -31,9 +33,11 @@ func TestTextSelectionHighlightShape(t *testing.T) {
 				return page.X + x/300*bounds.W, page.Y + (430-y)/430*bounds.H
 			}
 			drag := func(x1, y1, x2, y2 float32) {
-				view.Press(point(x1, y1))
-				view.Move(point(x2, y2))
-				view.Release(point(x2, y2))
+				p1x, p1y := point(x1, y1)
+				p2x, p2y := point(x2, y2)
+				view.Press(ui.Point{X: p1x, Y: p1y}, 0)
+				view.MoveTo(ui.Point{X: p2x, Y: p2y})
+				view.Release(ui.Point{X: p2x, Y: p2y})
 			}
 			before := view.Image()
 			check := func(x, y float32, selected bool) {

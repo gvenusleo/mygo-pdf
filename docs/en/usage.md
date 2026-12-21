@@ -12,7 +12,7 @@ go get github.com/gvenusleo/mygo-pdf/pdf@latest
 
 ## Mount the viewer
 
-Create the viewer once on its window's UI thread and keep it with the host's window state. The example below takes PDF bytes the host already has. Call `newPreview` from the application's window setup, such as its `App.WhenReady` callback.
+Create the viewer once on its window's UI thread and keep it with the host's window state. The example below takes PDF bytes the host already has. Call `newPreview` on the main thread from the application's window setup, such as its `App.WhenReady` callback. `mygo.NewWindow` and `pdf.NewViewer` both run on the main thread, and `ui.View` mounts after `newPreview` returns.
 
 ```go
 import (
@@ -27,10 +27,8 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
     var viewer *pdf.Viewer
     window := mygo.NewWindow(mygo.WindowOptions{
         Title: "PDF Preview",
-        Content: ui.View(func(c *ui.Context) {
-            if viewer != nil {
-                viewer.View(c.Key("pdf"), nil)
-            }
+        Content: ui.View(func() {
+            viewer.View()
         }),
     })
     var err error
@@ -44,7 +42,7 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 }
 ```
 
-To embed in an existing window, keep the `Viewer` in that window's state and call `View` from the desired pane. `c.Key("pdf")` gives the view a stable identity. Pass `nil` for a fixed parent layout or a comparable value that changes when the host rearranges the pane.
+To embed in an existing window, keep the `Viewer` in that window's state and call `View()` from the desired pane. The viewer automatically tracks changes to its parent bounds.
 
 ## Run the host
 

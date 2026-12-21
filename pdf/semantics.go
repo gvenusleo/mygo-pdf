@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 )
@@ -20,8 +21,8 @@ func (v *Viewer) linkBounds(page ui.Rect, link pageLink) (ui.Rect, bool) {
 	}
 	r.X, r.Y, r.W, r.H = r.X*page.W, r.Y*page.H, r.W*page.W, r.H*page.H
 	x, y := r.X+page.X, r.Y+page.Y
-	return ui.Rect(r), r.W > 0 && r.H > 0 && x < v.scroll.X+v.width && x+r.W > v.scroll.X &&
-		y < v.scroll.Y+v.height && y+r.H > v.scroll.Y
+	return ui.Rect(r), r.W > 0 && r.H > 0 && x < v.scrollX+v.width && x+r.W > v.scrollX &&
+		y < v.scrollY+v.height && y+r.H > v.scrollY
 }
 
 func (v *Viewer) hasSemanticLink(key semanticLinkKey, first, last int) bool {
@@ -36,43 +37,136 @@ func (v *Viewer) hasSemanticLink(key semanticLinkKey, first, last int) bool {
 	return visible
 }
 
-func (v *Viewer) pageSemantics(c *ui.Context, page int, bounds ui.Rect, data *geometry) {
-	if data.Text != "" {
-		ui.Box(c.Key("text")).Absolute().Size(bounds.W, bounds.H).PassThrough().Role(ui.RoleText).Label(data.Text)
+type visibleSemanticLink struct {
+	index int
+	link  pageLink
+	rect  ui.Rect
+	label string
+}
+
+func (v *Viewer) reconcilePageSemantics(node *pageNode, doc uint64, page int, bounds ui.Rect, frame *pageFrame, data *geometry) {
+	if frame == nil || data == nil {
+		if node.textEl.Valid() {
+			node.textEl.Remove()
+			node.textEl, node.text = ui.Element{}, ""
+		}
+		for i, ln := range node.links {
+			ln.el.Remove()
+			delete(node.links, i)
+		}
+		return
 	}
+	if data.Text != "" {
+		if !node.textEl.Valid() || node.text != data.Text {
+			if node.textEl.Valid() {
+				node.textEl.Remove()
+			}
+			node.el.Children(func() {
+				node.textEl = ui.Box().PassThrough(true).Role(ui.RoleText).Label(data.Text)
+			})
+			node.text = data.Text
+		}
+		node.textEl.Place(0, 0, bounds.W, bounds.H)
+	} else if node.textEl.Valid() {
+		node.textEl.Remove()
+		node.textEl, node.text = ui.Element{}, ""
+	}
+	var visible []visibleSemanticLink
+	minRecreate := len(data.Links)
 	for i, link := range data.Links {
 		if link.URL != "" && v.options.OnLink == nil || link.URL == "" && link.Page < 0 {
 			continue
 		}
-		r, visible := v.linkBounds(bounds, link)
-		if !visible {
+		r, ok := v.linkBounds(bounds, link)
+		if !ok {
 			continue
 		}
 		label := cmp.Or(link.Label, link.URL)
 		if label == "" {
 			label = fmt.Sprintf(cmp.Or(v.options.Labels.Page, "Page %d"), link.Page+1)
 		}
-		key := semanticLinkKey{v.document, page, i}
-		element := ui.Box(c.Key(key)).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).
-			Role(ui.RoleLink).Label(label).Focusable().FocusRing(true).PassThrough().OnClick(func() {
-			if key.document == v.document {
-				v.openLink(link)
+		visible = append(visible, visibleSemanticLink{index: i, link: link, rect: r, label: label})
+		if minRecreate == len(data.Links) {
+			ln := node.links[i]
+			if ln == nil || !ln.el.Valid() || ln.label != label {
+				minRecreate = i
 			}
-		})
-		if v.focusedLink.document == 0 && element.Focused() {
-			v.focusedLink = key
+		}
+	}
+	refocusIdx := -1
+	if minRecreate < len(data.Links) {
+		for i, ln := range node.links {
+			if i >= minRecreate {
+				if ln.el.Focused() {
+					refocusIdx = i
+				}
+				ln.el.Remove()
+				delete(node.links, i)
+			}
+		}
+	}
+	for _, vl := range visible {
+		i := vl.index
+		key := semanticLinkKey{doc, page, i}
+		ln := node.links[i]
+		if ln == nil || !ln.el.Valid() || ln.label != vl.label {
+			if ln != nil && ln.el.Valid() {
+				ln.el.Remove()
+			}
+			if node.links == nil {
+				node.links = make(map[int]*linkNode)
+			}
+			var el ui.Element
+			linkCopy := vl.link
+			node.el.Children(func() {
+				el = ui.Box().Role(ui.RoleLink).Label(vl.label).Focusable().FocusRing(true).PassThrough(true).
+					OnClick(func() {
+						if key.document == v.document {
+							v.openLink(linkCopy)
+						}
+					}).
+					OnFocus(func(focused bool) {
+						if focused {
+							v.focusedLink = key
+						} else if v.focusedLink == key {
+							v.focusedLink = semanticLinkKey{}
+						}
+					})
+			})
+			ln = &linkNode{el: el, label: vl.label}
+			node.links[i] = ln
+		}
+		ln.pass = node.pass
+		ln.el.Place(vl.rect.X, vl.rect.Y, vl.rect.W, vl.rect.H)
+		if i == refocusIdx {
+			ln.el.Focus(ui.FocusOptions{PreventScroll: true})
+		}
+	}
+	for i, ln := range node.links {
+		if ln.pass != node.pass {
+			ln.el.Remove()
+			delete(node.links, i)
 		}
 	}
 }
 
-func (v *Viewer) findHighlight(c *ui.Context, page int, bounds ui.Rect) {
+func (v *Viewer) paintFindHighlight(p *ui.Painter, page int, bounds ui.Rect) {
 	if match := v.findMatch; match != nil && match.Page == page {
+		color := s.Palette.Accent.Alpha(0.35)
 		for _, box := range match.Boxes {
-			v.paintHighlight(c, box, bounds, c.Theme().Accent.Alpha(0.35))
+			v.paintHighlight(p, box, bounds, color)
 		}
 	}
 }
 
-func (v *Viewer) paintHighlight(c *ui.Context, box pdfium.Rect, bounds ui.Rect, color ui.Color) {
-	highlightRect(c, ui.Rect(rotatedRect(box, v.rotation)), bounds, color)
+func (v *Viewer) paintHighlight(p *ui.Painter, box pdfium.Rect, bounds ui.Rect, color s.Color) {
+	r := ui.Rect(rotatedRect(box, v.rotation))
+	if r.W > 0 {
+		p.Fill(ui.Rect{
+			X: bounds.X + r.X*bounds.W,
+			Y: bounds.Y + r.Y*bounds.H,
+			W: r.W * bounds.W,
+			H: r.H * bounds.H,
+		}, color, 0)
+	}
 }
