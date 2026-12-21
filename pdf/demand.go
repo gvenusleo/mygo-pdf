@@ -128,13 +128,11 @@ func (v *Viewer) midGesturePreview(first, last int, demand pageRasterDemand) (ra
 			continue
 		}
 		cur := entry.frame.key.Size
-		// Do not render a whole-page mid-gesture upgrade when sharper live tile previews
-		// already cover this page and would paint over the whole-page bitmap anyway.
-		if prev := v.tilePreviews[i]; len(prev) > 0 && prev[0].Document == v.document && prev[0].Rotation == v.rotation {
-			if slices.ContainsFunc(prev, func(k rasterKey) bool { return v.tiles[k].frame != nil }) {
-				cur.X = max(cur.X, prev[0].Size.X)
-				cur.Y = max(cur.Y, prev[0].Size.Y)
-			}
+		// A partial tile grid still needs a whole-page preview to fill its gaps.
+		if prev := v.tilePreviews[i]; len(prev) > 0 && prev[0].Document == v.document && prev[0].Rotation == v.rotation &&
+			v.tileGridCoversViewport(v.layout.page(i), prev[0].Size, prev) {
+			cur.X = max(cur.X, prev[0].Size.X)
+			cur.Y = max(cur.Y, prev[0].Size.Y)
 		}
 		if float64(target.Size.X) >= float64(cur.X)*zoomMidPreviewMinRatio ||
 			float64(target.Size.Y) >= float64(cur.Y)*zoomMidPreviewMinRatio {

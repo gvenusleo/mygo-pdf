@@ -413,6 +413,38 @@ func TestDisplayScaleAndScrollPhaseSettle(t *testing.T) {
 	}
 }
 
+func TestMidGesturePreviewWithPartialTileCoverage(t *testing.T) {
+	v := zoomTestViewer()
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.SetScale(2)
+	v.SetZoom(3)
+	view.Frame()
+
+	// Resume zooming after the fallback and only the first sharp tile arrive.
+	if len(v.tileKeys) < 2 || len(v.wanted) == 0 || !v.wanted[0].Tile.Empty() {
+		t.Fatal("expected a whole-page fallback and multiple tiles")
+	}
+	fallback := v.wanted[0]
+	for _, key := range []rasterKey{fallback, v.tileKeys[0]} {
+		pixels := image.NewRGBA(image.Rectangle{Max: key.Region().Size()})
+		if !v.applyRasterResult(key, &pageFrame{key: key, pixels: pixels}, nil) {
+			t.Fatalf("could not install %v", key)
+		}
+	}
+	view.Frame()
+	for range 9 {
+		view.Pinch(ui.Point{X: 450, Y: 350}, 1.015)
+	}
+	prev := v.tilePreviews[0]
+	if !v.zoomGesture.active() || len(prev) == 0 || v.tileGridCoversViewport(v.layout.page(0), prev[0].Size, prev) {
+		t.Fatal("expected a partially covered viewport during the pinch")
+	}
+	if len(v.wanted) != 1 || !v.wanted[0].Tile.Empty() || v.wanted[0].Size.X <= fallback.Size.X {
+		t.Fatalf("expected a sharper whole-page preview for tile gaps, got %v", v.wanted)
+	}
+}
+
 func TestHighDPITilesSolidAndMidGestureZoom(t *testing.T) {
 	v := zoomTestViewer()
 	v.metadata = map[int]cachedGeometry{
