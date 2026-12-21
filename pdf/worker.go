@@ -5,10 +5,22 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/gvenusleo/mygo-pdf/internal/layout"
 	"github.com/gvenusleo/mygo-pdf/internal/render"
 )
+
+const (
+	maxTileBatch    = 4
+	tileBatchWindow = 16 * time.Millisecond
+)
+
+type rasterResult struct {
+	key   rasterKey
+	frame *pageFrame
+	err   error
+}
 
 type loadJob struct {
 	ctx      context.Context
@@ -213,11 +225,51 @@ func (w *worker) nextRaster(task *workerTask) {
 	task.ctx, w.cancelPage = context.WithCancel(context.Background())
 }
 
-func (w *worker) completeRasterTask(key rasterKey, delivered bool) {
+func (w *worker) nextBatchTile(docID uint64, batch []rasterResult) (rasterKey, context.Context, bool) {
 	w.mu.Lock()
-	w.cancelPage()
-	w.cancelPage = nil
+	defer w.mu.Unlock()
+	if w.cancelPage != nil {
+		w.cancelPage()
+		w.cancelPage = nil
+	}
+	if w.clear || w.load != nil || w.copy != nil || w.dimensions.hasWanted() || w.shouldReadMetadata() {
+		return rasterKey{}, nil, false
+	}
+	for i, key := range w.pages {
+		if key == w.prefetch || key.Tile.Empty() || key.Document != docID {
+			return rasterKey{}, nil, false
+		}
+		if slices.ContainsFunc(batch, func(r rasterResult) bool { return r.key == key }) {
+			continue
+		}
+		if i < w.missingBitmaps {
+			w.missingBitmaps--
+		}
+		w.pages = slices.Delete(w.pages, i, i+1)
+		w.inFlight = key
+		w.background = false
+		ctx, cancel := context.WithCancel(context.Background())
+		w.cancelPage = cancel
+		return key, ctx, true
+	}
+	return rasterKey{}, nil, false
+}
+
+func (w *worker) completeRasterTask(key rasterKey, delivered bool) {
+	var keys []rasterKey
 	if delivered {
+		keys = []rasterKey{key}
+	}
+	w.completeRasterBatch(keys)
+}
+
+func (w *worker) completeRasterBatch(delivered []rasterKey) {
+	w.mu.Lock()
+	if w.cancelPage != nil {
+		w.cancelPage()
+		w.cancelPage = nil
+	}
+	for _, key := range delivered {
 		if i := slices.Index(w.pages, key); i >= 0 {
 			if i < w.missingBitmaps {
 				w.missingBitmaps--
@@ -414,6 +466,10 @@ func renderLoad(e *engine, ctx context.Context, doc *document, keys []rasterKey,
 }
 
 func (v *Viewer) renderPage(e *engine, doc *document, key rasterKey, ctx context.Context, background bool) {
+	if !background && !key.Tile.Empty() {
+		v.renderTileBatch(e, doc, key, ctx)
+		return
+	}
 	delivered := false
 	if doc != nil && doc.ID == key.Document && ctx.Err() == nil {
 		frame, err := renderFrame(e, ctx, doc, key, background)
@@ -422,6 +478,38 @@ func (v *Viewer) renderPage(e *engine, doc *document, key rasterKey, ctx context
 		}
 	}
 	v.worker.completeRasterTask(key, delivered)
+}
+
+func (v *Viewer) renderTileBatch(e *engine, doc *document, key rasterKey, ctx context.Context) {
+	if doc == nil || doc.ID != key.Document {
+		v.worker.completeRasterTask(key, false)
+		return
+	}
+	start := time.Now()
+	var batch []rasterResult
+	for ctx.Err() == nil {
+		frame, err := renderFrame(e, ctx, doc, key, false)
+		if ctx.Err() != nil {
+			break
+		}
+		batch = append(batch, rasterResult{key: key, frame: frame, err: err})
+		if err != nil || len(batch) >= maxTileBatch || time.Since(start) >= tileBatchWindow {
+			break
+		}
+		nextKey, nextCtx, ok := v.worker.nextBatchTile(doc.ID, batch)
+		if !ok {
+			break
+		}
+		key, ctx = nextKey, nextCtx
+	}
+	var delivered []rasterKey
+	if len(batch) > 0 {
+		v.deliver(context.Background(), func() bool {
+			delivered = v.applyRasterBatch(batch)
+			return len(delivered) > 0
+		})
+	}
+	v.worker.completeRasterBatch(delivered)
 }
 
 func (v *Viewer) readMetadata(e *engine, doc *document, key geometryKey, ctx context.Context) {
@@ -466,6 +554,11 @@ func renderFrame(e *engine, ctx context.Context, doc *document, key rasterKey, b
 	pixels, err := e.Render(ctx, doc, key, background)
 	if err != nil {
 		return nil, err
+	}
+	if !key.Tile.Empty() {
+		if solidColor, ok := detectSolidRGBA(pixels.Pix); ok {
+			return &pageFrame{key: key, solid: true, solidColor: solidColor}, nil
+		}
 	}
 	return &pageFrame{key: key, pixels: pixels}, nil
 }

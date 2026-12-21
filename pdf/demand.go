@@ -87,9 +87,61 @@ func (v *Viewer) requestVisible(first, last int) pageRasterDemand {
 		if next >= 0 && next < len(v.pages) && v.layout.Geometry.Exact(next) && v.cache[next].frame == nil {
 			requests = v.requestPage(requests, v.layout.rasterKey(v.document, next, render.PreviewResolution(v.zoom)))
 		}
+	} else if missing == 0 {
+		if mid, ok := v.midGesturePreview(first, last, demand); ok {
+			requests = append(requests, mid)
+		}
 	}
 	v.setRasterDemand(requests, next, missing, v.metadataRequests(first, last))
 	return demand
+}
+
+func (v *Viewer) midGesturePreview(first, last int, demand pageRasterDemand) (rasterKey, bool) {
+	if v.ctx == nil || !v.zoomGesture.active() {
+		return rasterKey{}, false
+	}
+	if mid := v.zoomGesture.midPreview; mid.Document != 0 {
+		entry := v.cache[mid.Page]
+		if mid.Document != v.document || mid.Rotation != v.rotation || mid.Page < first || mid.Page > last ||
+			mid.Size.X*mid.Size.Y*4 > demand.budget ||
+			(entry.frame != nil && entry.frame.key == mid) || entry.failed == mid {
+			v.zoomGesture.midPreview = rasterKey{}
+		} else {
+			return mid, true
+		}
+	}
+	now := v.ctx.Now()
+	if v.zoomGesture.lastPreviewAt.IsZero() || now.Sub(v.zoomGesture.lastPreviewAt) < zoomMidPreviewInterval {
+		return rasterKey{}, false
+	}
+	res := render.FullPageResolution(v.scale)
+	for i := first; i <= last; i++ {
+		if !v.layout.Geometry.Exact(i) {
+			continue
+		}
+		entry := v.cache[i]
+		if entry.frame == nil {
+			continue
+		}
+		target := v.layout.rasterKey(v.document, i, res)
+		if target.Size.X*target.Size.Y*4 > demand.budget || entry.failed == target {
+			continue
+		}
+		cur := entry.frame.key.Size
+		// A partial tile grid still needs a whole-page preview to fill its gaps.
+		if prev := v.tilePreviews[i]; len(prev) > 0 && prev[0].Document == v.document && prev[0].Rotation == v.rotation &&
+			v.tileGridCoversViewport(v.layout.page(i), prev[0].Size, prev) {
+			cur.X = max(cur.X, prev[0].Size.X)
+			cur.Y = max(cur.Y, prev[0].Size.Y)
+		}
+		if float64(target.Size.X) >= float64(cur.X)*zoomMidPreviewMinRatio ||
+			float64(target.Size.Y) >= float64(cur.Y)*zoomMidPreviewMinRatio {
+			v.zoomGesture.midPreview = target
+			v.zoomGesture.lastPreviewAt = now
+			return target, true
+		}
+	}
+	return rasterKey{}, false
 }
 
 func (v *Viewer) prefetchPage(first, last int) int {

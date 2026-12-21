@@ -413,6 +413,171 @@ func TestDisplayScaleAndScrollPhaseSettle(t *testing.T) {
 	}
 }
 
+func TestMidGesturePreviewWithPartialTileCoverage(t *testing.T) {
+	v := zoomTestViewer()
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.SetScale(2)
+	v.SetZoom(3)
+	view.Frame()
+
+	// Resume zooming after the fallback and only the first sharp tile arrive.
+	if len(v.tileKeys) < 2 || len(v.wanted) == 0 || !v.wanted[0].Tile.Empty() {
+		t.Fatal("expected a whole-page fallback and multiple tiles")
+	}
+	fallback := v.wanted[0]
+	for _, key := range []rasterKey{fallback, v.tileKeys[0]} {
+		pixels := image.NewRGBA(image.Rectangle{Max: key.Region().Size()})
+		if !v.applyRasterResult(key, &pageFrame{key: key, pixels: pixels}, nil) {
+			t.Fatalf("could not install %v", key)
+		}
+	}
+	view.Frame()
+	for range 9 {
+		view.Pinch(ui.Point{X: 450, Y: 350}, 1.015)
+	}
+	prev := v.tilePreviews[0]
+	if !v.zoomGesture.active() || len(prev) == 0 || v.tileGridCoversViewport(v.layout.page(0), prev[0].Size, prev) {
+		t.Fatal("expected a partially covered viewport during the pinch")
+	}
+	if len(v.wanted) != 1 || !v.wanted[0].Tile.Empty() || v.wanted[0].Size.X <= fallback.Size.X {
+		t.Fatalf("expected a sharper whole-page preview for tile gaps, got %v", v.wanted)
+	}
+}
+
+func TestPinchUpdatesExistingAccessibleLinks(t *testing.T) {
+	v := zoomTestViewer()
+	v.metadata = map[int]cachedGeometry{0: {data: &geometry{Links: []pageLink{
+		{Label: "Near", Bounds: pdfium.Rect{X: 0.15, Y: 0.15, W: 0.05, H: 0.05}},
+		{Label: "Far", Bounds: pdfium.Rect{X: 0.85, Y: 0.85, W: 0.05, H: 0.05}},
+	}}}}
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	key := v.wanted[0]
+	v.applyRasterResult(key, &pageFrame{key: key, pixels: image.NewRGBA(key.Region())}, nil)
+	view.Frame()
+	near, ok := view.AccessByRole(ui.RoleLink, "Near")
+	if !ok || !near.Focusable || near.Bounds.W == 0 {
+		t.Fatal("missing near link before zoom")
+	}
+	if far, ok := view.AccessByRole(ui.RoleLink, "Far"); !ok || !far.Focusable || far.Offscreen {
+		t.Fatal("missing far link before zoom")
+	}
+
+	view.Pinch(ui.Point{X: 220, Y: 20}, 3)
+	if !v.zoomGesture.active() || v.hasSemanticLink(semanticLinkKey{v.document, 0, 1}, 0, 0) {
+		t.Fatal("expected the pinch to move the far link outside the viewport")
+	}
+	if _, ok := view.AccessByRole(ui.RoleLink, "Far"); ok {
+		t.Error("offscreen link remained accessible during zoom")
+	}
+	if got, ok := view.AccessByRole(ui.RoleLink, "Near"); !ok || !got.Focusable || math.Abs(float64(got.Bounds.W-3*near.Bounds.W)) > 0.5 {
+		t.Errorf("near link did not scale with the page: before=%v after=%v", near.Bounds, got.Bounds)
+	}
+}
+
+func TestHighDPITilesSolidAndMidGestureZoom(t *testing.T) {
+	v := zoomTestViewer()
+	v.metadata = map[int]cachedGeometry{
+		0: {data: &geometry{Links: []pageLink{{Bounds: pdfium.Rect{X: 0.42, Y: 0.42, W: 0.1, H: 0.05}, Page: 0}}}},
+	}
+	view := ui.NewTester(func() { v.View() }, 1920, 1080)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.SetScale(2)
+	view.Frame()
+
+	// Start zoomed out so the page holds a low-resolution bitmap before a sustained pinch in.
+	v.SetZoom(0.5)
+	view.Frame()
+	if len(v.wanted) == 0 || !v.wanted[0].Tile.Empty() {
+		t.Fatalf("expected whole-page request at 0.5x, wanted=%v", v.wanted)
+	}
+	preview := v.wanted[0]
+	if !v.applyRasterResult(preview, &pageFrame{key: preview, pixels: image.NewRGBA(preview.Region())}, nil) {
+		t.Fatalf("low-res preview was not accepted: %v", preview)
+	}
+	view.Frame()
+	node := v.pageNodes[pageNodeKey{v.document, 0}]
+	if node == nil || len(node.links) != 1 {
+		t.Fatalf("expected semantic link before pinch, got node=%v", node)
+	}
+	// Start a sustained continuous pinch past zoomMidPreviewInterval: semantics stay deferred
+	// while active, and a stable sharper whole-page mid-gesture preview is requested.
+	pageRect := v.layout.page(0)
+	center := ui.Point{X: pageRect.X + pageRect.W/2, Y: pageRect.Y + pageRect.H/2}
+	view.Pinch(center, 4.5)
+	v.zoomGesture.lastPreviewAt = v.zoomGesture.lastPreviewAt.Add(-zoomMidPreviewInterval)
+	v.zoomGesture.until = v.zoomGesture.until.Add(100 * time.Millisecond)
+	v.metadata[0].data.Links = append(v.metadata[0].data.Links, pageLink{Bounds: pdfium.Rect{X: 0.48, Y: 0.48, W: 0.1, H: 0.05}, Page: 0})
+	view.Pinch(center, 1.05)
+	if len(node.links) != 1 {
+		t.Fatalf("new link was created during active zoom: links=%d", len(node.links))
+	}
+	if len(v.wanted) != 1 || !v.wanted[0].Tile.Empty() || v.wanted[0].Size.X <= preview.Size.X {
+		t.Fatalf("expected sharper mid-gesture preview, wanted=%v (prev %v)", v.wanted, preview.Size)
+	}
+	mid := v.wanted[0]
+	// A subsequent pinch must keep the in-flight mid-gesture preview stable instead of thrashing.
+	view.Pinch(center, 1.02)
+	if len(v.wanted) != 1 || v.wanted[0] != mid {
+		t.Fatalf("mid-gesture preview thrashed on follow-up pinch: got %v, want [%v]", v.wanted, mid)
+	}
+
+	// Settle at high zoom on 1920x1080@2x: adaptive tile budget must keep full 2x scale.
+	v.settleZoomGesture()
+	v.redraw()
+	view.Frame()
+	if len(node.links) != 2 {
+		t.Fatalf("semantic links did not reconcile after zoom settled: links=%d", len(node.links))
+	}
+	if len(v.tileKeys) == 0 {
+		t.Fatal("expected high-DPI tiles after zoom settled")
+	}
+	pageW := v.layout.page(0).W
+	if got, want := float32(v.tileKeys[0].Size.X), 2*pageW; got < want {
+		t.Fatalf("1080p 2x tile width = %v, want at least full 2x (%v)", got, want)
+	}
+
+	// Solid tiles consume zero cache bytes, paint without a bitmap texture, and reject non-uniform/translucent input.
+	tint := color.RGBA{0x12, 0x34, 0x56, 0xff}
+	tilePixels := image.NewRGBA(v.tileKeys[0].Region().Sub(v.tileKeys[0].Region().Min))
+	draw.Draw(tilePixels, tilePixels.Bounds(), image.NewUniform(tint), image.Point{}, draw.Src)
+	col, ok := detectSolidRGBA(tilePixels.Pix)
+	if !ok {
+		t.Fatal("detectSolidRGBA missed uniform opaque tile")
+	}
+	tilePixels.Pix[len(tilePixels.Pix)-4] ^= 0xff
+	if _, ok := detectSolidRGBA(tilePixels.Pix); ok {
+		t.Fatal("detectSolidRGBA accepted a tile differing past the 32-byte prefix")
+	}
+	translucent := []byte{255, 255, 255, 128, 255, 255, 255, 128}
+	if _, ok := detectSolidRGBA(translucent); ok {
+		t.Fatal("detectSolidRGBA accepted translucent pixels")
+	}
+	for _, key := range v.tileKeys {
+		if !v.applyRasterResult(key, &pageFrame{key: key, solid: true, solidColor: col}, nil) {
+			t.Fatalf("solid tile result was rejected: %v", key)
+		}
+	}
+	if v.tileBytes != 0 || v.tiles[v.tileKeys[0]].frame.bitmap != nil {
+		t.Fatalf("solid tiles used bytes=%d or bitmap=%v", v.tileBytes, v.tiles[v.tileKeys[0]].frame.bitmap)
+	}
+	view.Frame()
+	if got := view.Image().RGBAAt(2*int(center.X), 2*int(center.Y)); got != tint {
+		t.Fatalf("solid tile did not paint expected color: got %v, want %v", got, tint)
+	}
+
+	// Once sharp live tiles cover the page, a sustained pinch must not schedule an invisible whole-page upgrade.
+	view.Pinch(center, 1.1)
+	v.zoomGesture.lastPreviewAt = v.zoomGesture.lastPreviewAt.Add(-zoomMidPreviewInterval)
+	v.zoomGesture.until = v.zoomGesture.until.Add(100 * time.Millisecond)
+	view.Pinch(center, 1.05)
+	if len(v.wanted) != 0 {
+		t.Fatalf("mid-gesture preview ran despite sharper live tile previews: wanted=%v", v.wanted)
+	}
+}
+
 func zoomTestViewer() *Viewer {
 	v := &Viewer{
 		worker:   &worker{wake: make(chan struct{}, 1)},

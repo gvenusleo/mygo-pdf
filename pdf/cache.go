@@ -24,24 +24,46 @@ func (v *Viewer) clearTiles() {
 }
 
 func (v *Viewer) applyRasterResult(key rasterKey, frame *pageFrame, err error) bool {
+	if !v.storeRasterResult(key, frame, err) {
+		return false
+	}
+	v.redraw()
+	return true
+}
+
+func (v *Viewer) applyRasterBatch(results []rasterResult) []rasterKey {
+	var delivered []rasterKey
+	for _, res := range results {
+		if v.storeRasterResult(res.key, res.frame, res.err) {
+			delivered = append(delivered, res.key)
+		}
+	}
+	if len(delivered) > 0 {
+		v.redraw()
+	}
+	return delivered
+}
+
+func (v *Viewer) storeRasterResult(key rasterKey, frame *pageFrame, err error) bool {
 	if v.document != key.Document || key.Rotation != v.rotation || !slices.Contains(v.wanted, key) {
 		return false
 	}
 	if !key.Tile.Empty() {
 		entry := v.tiles[key]
 		if err == nil {
+			oldBytes := 0
+			if entry.frame != nil {
+				oldBytes = entry.frame.frameBytes()
+			}
 			frame.installBitmap(entry.frame)
 			v.tiles[key] = cachedPage{frame: frame}
-			if entry.frame == nil {
-				v.tileBytes += frame.frameBytes()
-			}
+			v.tileBytes += frame.frameBytes() - oldBytes
 			v.trimTiles()
 		} else {
 			entry.failed, entry.err = key, err
 			v.tiles[key] = entry
 		}
 		v.tileRev++
-		v.redraw()
 		return true
 	}
 	if err == nil {
@@ -54,7 +76,6 @@ func (v *Viewer) applyRasterResult(key rasterKey, frame *pageFrame, err error) b
 		entry.failed, entry.err = key, err
 		v.cache[key.Page] = entry
 	}
-	v.redraw()
 	return true
 }
 
@@ -76,7 +97,11 @@ func (v *Viewer) removePage(page int) {
 }
 
 func (f *pageFrame) installBitmap(old *pageFrame) {
-	if old != nil && old.key.Region().Size() == f.key.Region().Size() {
+	if f.solid {
+		f.pixels = nil
+		return
+	}
+	if old != nil && !old.solid && old.bitmap != nil && old.key.Region().Size() == f.key.Region().Size() {
 		// Reuse the texture so a PDF refresh only has to upload new pixels.
 		old.bitmap.Update(f.pixels)
 		f.bitmap = old.bitmap
@@ -87,6 +112,9 @@ func (f *pageFrame) installBitmap(old *pageFrame) {
 }
 
 func (f *pageFrame) frameBytes() int {
+	if f.solid {
+		return 0
+	}
 	region := f.key.Region()
 	return region.Dx() * region.Dy() * 4
 }

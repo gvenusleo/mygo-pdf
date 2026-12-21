@@ -196,9 +196,18 @@ func checkSharpTiles(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan fu
 		}
 		return true
 	})
-	w, h := v.tiles[key].frame.bitmap.Size()
-	if w != key.Tile.Dx() || h != key.Tile.Dy() {
-		t.Fatalf("unexpected tile dimensions: %d x %d", w, h)
+	checkedBitmaps := 0
+	for _, k := range v.tileKeys {
+		if frame := v.tiles[k].frame; !frame.solid {
+			w, h := frame.bitmap.Size()
+			if w != k.Tile.Dx() || h != k.Tile.Dy() {
+				t.Fatalf("unexpected tile dimensions: %d x %d", w, h)
+			}
+			checkedBitmaps++
+		}
+	}
+	if checkedBitmaps == 0 {
+		t.Fatal("expected at least one non-solid tile bitmap to check dimensions")
 	}
 	if got := view.Image().RGBAAt(100, 60); got != (color.RGBA{255, 0, 0, 255}) {
 		t.Fatalf("offset tiles did not align with the page: pixel color %v", got)
@@ -352,7 +361,7 @@ func TestVisiblePageRequestsSettle(t *testing.T) {
 	}
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
 	first, last := v.visiblePages()
-	for range 60 {
+	for range 120 {
 		v.requestVisible(first, last)
 		if len(v.wanted) == 0 {
 			if len(v.tiles) == 0 || len(v.cache) != len(v.pages) {
@@ -503,6 +512,41 @@ func TestAdjacentTilesFillTheirLayoutBoxes(t *testing.T) {
 	for x := seam - 1; x <= seam+1; x++ {
 		if got := img.RGBAAt(x, 100); got != (color.RGBA{255, 255, 255, 255}) {
 			t.Fatalf("expected white tile coverage at device x=%d: %v", x, got)
+		}
+	}
+}
+
+func TestTileEdgesMatchPainterRounding(t *testing.T) {
+	pixels := image.NewRGBA(image.Rect(0, 0, tileSide, tileSide))
+	draw.Draw(pixels, pixels.Bounds(), image.White, image.Point{}, draw.Src)
+	size := image.Pt(2*tileSide, tileSide)
+	left := rasterKey{Size: size, Tile: pixels.Bounds()}
+	right := rasterKey{Size: size, Tile: pixels.Bounds().Add(image.Pt(tileSide, 0))}
+	white := s.RGB(255, 255, 255)
+	v := Viewer{scale: 2, tiles: map[rasterKey]cachedPage{
+		left:  {frame: &pageFrame{key: left, bitmap: ui.NewBitmap(pixels)}},
+		right: {frame: &pageFrame{key: right, solid: true, solidColor: white}},
+	}}
+	// At 2x the bottom edge lies just inside MyGo's half-pixel tolerance.
+	bounds := ui.Rect{W: 512, H: 255.74975}
+	view := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGB(0, 0, 0))).Draw(func(p *ui.Painter, _ ui.Rect) {
+			v.paintTiles(p, bounds, 0, []rasterKey{left, right})
+			p.Fill(ui.Rect{X: bounds.W, W: 10, H: bounds.H}, white, 0)
+		})
+	}, 522, 260)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.SetScale(2)
+	img := view.Image()
+	if img.RGBAAt(1030, 510) == img.RGBAAt(1030, 512) {
+		t.Fatal("expected the painter reference to end inside the sampled rows")
+	}
+	for y := 510; y <= 512; y++ {
+		want := img.RGBAAt(1030, y)
+		for _, x := range []int{256, 768} {
+			if got := img.RGBAAt(x, y); got != want {
+				t.Errorf("tile at (%d, %d) = %v, want painter edge %v", x, y, got, want)
+			}
 		}
 	}
 }

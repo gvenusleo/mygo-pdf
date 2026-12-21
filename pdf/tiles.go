@@ -10,6 +10,10 @@ import (
 	"github.com/gvenusleo/mygo-pdf/internal/render"
 )
 
+func (v *Viewer) tileBudget() int {
+	return render.TileCacheBudget(v.width, v.height, v.scale)
+}
+
 func (v *Viewer) requestTiles(first, last int, all bool) []rasterKey {
 	v.tileKeys = v.visibleTiles(first, last, all)
 	for key, entry := range v.tiles {
@@ -21,6 +25,7 @@ func (v *Viewer) requestTiles(first, last int, all bool) []rasterKey {
 			v.removeTile(key)
 		}
 	}
+	v.trimTiles()
 	var requests []rasterKey
 	for _, key := range v.tileKeys {
 		entry := v.tiles[key]
@@ -85,7 +90,10 @@ func (v *Viewer) tileKeysForPage(page int) []rasterKey {
 }
 
 func (v *Viewer) trimTiles() {
-	for v.tileBytes > render.TileBudget {
+	budget := v.tileBudget()
+	// Bound total entries so zero-byte solid tiles cannot grow the map without limit.
+	maxEntries := max(256, budget/(tileSide*tileSide*4)*4)
+	for v.tileBytes > budget || len(v.tiles) > maxEntries {
 		var evict rasterKey
 		bestDistance := -1
 		for key, entry := range v.tiles {
@@ -118,15 +126,16 @@ const tileSide = 512
 
 func (v *Viewer) tileRasterSize(page ui.Rect) image.Point {
 	area := float64(v.width) * float64(v.height)
+	budget := v.tileBudget()
 	// Allow for tiles that cross the viewport edge and keep PDFium dimensions bounded.
-	scale := min(v.scale, math.Sqrt(float64(render.TileBudget)*0.6/(4*max(1, area))),
+	scale := min(v.scale, math.Sqrt(float64(budget)*0.6/(4*max(1, area))),
 		float64(1<<24)/float64(max(page.W, page.H)))
 	return image.Pt(max(1, int(math.Ceil(float64(page.W)*scale))), max(1, int(math.Ceil(float64(page.H)*scale))))
 }
 
 func (v *Viewer) visibleTiles(first, last int, all bool) []rasterKey {
 	var keys []rasterKey
-	const maxTiles = render.TileBudget / (tileSide * tileSide * 4)
+	maxTiles := max(1, v.tileBudget()/(tileSide*tileSide*4))
 	for i := first; i <= last; i++ {
 		if !v.layout.Geometry.Exact(i) {
 			continue

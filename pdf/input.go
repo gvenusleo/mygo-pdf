@@ -42,6 +42,7 @@ func (v *Viewer) settleZoomGesture() {
 		v.cancelZoom()
 		v.cancelZoom = nil
 	}
+	v.zoomGesture.midPreview = rasterKey{}
 	v.zoomGesture.settled = true
 }
 
@@ -102,7 +103,20 @@ func (v *Viewer) onScroll(ev ui.ScrollEvent) bool {
 
 func (v *Viewer) zoomContinuously(zoom, x, y float32, now time.Time, fromScroll bool) {
 	if v.setZoom(zoom, x, y) {
-		v.zoomGesture = zoomGesture{until: now.Add(zoomSettleDelay), x: x, y: y, fromScroll: fromScroll}
+		lastPreviewAt := v.zoomGesture.lastPreviewAt
+		midPreview := v.zoomGesture.midPreview
+		if !v.zoomGesture.active() {
+			lastPreviewAt = now
+			midPreview = rasterKey{}
+		}
+		v.zoomGesture = zoomGesture{
+			until:         now.Add(zoomSettleDelay),
+			lastPreviewAt: lastPreviewAt,
+			midPreview:    midPreview,
+			x:             x,
+			y:             y,
+			fromScroll:    fromScroll,
+		}
 		v.scheduleZoomSettle()
 	}
 }
@@ -119,7 +133,7 @@ func (v *Viewer) scheduleZoomSettle() {
 	v.cancelZoom = v.ctx.After(remaining, func() {
 		v.cancelZoom = nil
 		if v.zoomGesture.active() && !v.zoomGesture.until.After(v.ctx.Now()) {
-			v.zoomGesture.settled = true
+			v.settleZoomGesture()
 			v.redraw()
 		}
 	})

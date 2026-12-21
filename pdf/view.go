@@ -562,15 +562,22 @@ func (v *Viewer) tileGridCoversViewport(bounds ui.Rect, size image.Point, keys [
 
 func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rasterKey) {
 	for _, key := range keys {
-		if key.Page != page || v.tiles[key].frame == nil {
+		frame := v.tiles[key].frame
+		if key.Page != page || frame == nil {
 			continue
 		}
 		x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
-		left, top := float32(key.Tile.Min.X)*x, float32(key.Tile.Min.Y)*y
-		width, height := float32(key.Tile.Max.X)*x-left, float32(key.Tile.Max.Y)*y-top
-		// Use the page's tile grid even when its aspect differs slightly from the raster grid.
-		dst := ui.Rect{X: bounds.X + left, Y: bounds.Y + top, W: width, H: height}
-		p.Image(v.tiles[key].frame.bitmap, dst, ui.FillBox)
+		// Painter snaps both images and fills to the same device pixel grid.
+		x0 := bounds.X + float32(key.Tile.Min.X)*x
+		y0 := bounds.Y + float32(key.Tile.Min.Y)*y
+		x1 := bounds.X + float32(key.Tile.Max.X)*x
+		y1 := bounds.Y + float32(key.Tile.Max.Y)*y
+		dst := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+		if frame.solid {
+			p.Fill(dst, frame.solidColor, 0)
+			continue
+		}
+		p.Image(frame.bitmap, dst, ui.FillBox)
 	}
 }
 

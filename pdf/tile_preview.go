@@ -147,11 +147,16 @@ func cutTileRegion(regions []image.Rectangle, cut image.Rectangle, covered func(
 }
 
 func (d tileDraw) paint(p *ui.Painter, bounds ui.Rect, origin image.Point, pixel float32) {
+	at := d.area.Min.Sub(origin)
+	dst := ui.Rect{X: bounds.X + float32(at.X)*pixel, Y: bounds.Y + float32(at.Y)*pixel, W: float32(d.area.Dx()) * pixel, H: float32(d.area.Dy()) * pixel}
+	if d.frame.solid {
+		p.Fill(dst, d.frame.solidColor, 0)
+		return
+	}
 	src := d.frame.key.Region().Size()
 	x, y := float32(src.X)/float32(d.dst.Dx()), float32(src.Y)/float32(d.dst.Dy())
 	offset := d.area.Min.Sub(d.dst.Min)
-	at := d.area.Min.Sub(origin)
 	p.ImageRegion(d.frame.bitmap,
 		ui.Rect{X: float32(offset.X) * x, Y: float32(offset.Y) * y, W: float32(d.area.Dx()) * x, H: float32(d.area.Dy()) * y},
-		ui.Rect{X: bounds.X + float32(at.X)*pixel, Y: bounds.Y + float32(at.Y)*pixel, W: float32(d.area.Dx()) * pixel, H: float32(d.area.Dy()) * pixel})
+		dst)
 }

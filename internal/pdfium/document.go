@@ -26,14 +26,17 @@ var (
 )
 
 type Document struct {
-	ID           uint64
-	handle       uintptr
-	pin          runtime.Pinner
-	Pages        []render.PageSize
-	copy         bool
-	accessible   bool
-	source       *fileSource
-	contentAreas map[int]Rect
+	ID              uint64
+	handle          uintptr
+	pin             runtime.Pinner
+	Pages           []render.PageSize
+	copy            bool
+	accessible      bool
+	source          *fileSource
+	contentAreas    map[int]Rect
+	cachedPage      uintptr
+	cachedPageIndex int
+	cachedPageInUse bool
 }
 
 func (e *Engine) Open(ctx context.Context, id uint64, data []byte) (*Document, error) {
@@ -168,6 +171,12 @@ func validSize(size float32) bool {
 
 func (e *Engine) close(doc *Document) {
 	if doc != nil {
+		// Release any cached page handle strictly before closing the document handle.
+		if doc.cachedPage != 0 {
+			e.closePage(doc.cachedPage)
+			doc.cachedPage = 0
+			doc.cachedPageInUse = false
+		}
 		if doc.handle != 0 {
 			e.closeDocument(doc.handle)
 		}
@@ -178,6 +187,43 @@ func (e *Engine) close(doc *Document) {
 			doc.source = nil
 		}
 	}
+}
+
+// acquirePage returns a PDFium page handle, reusing the document's single-page
+// cache when idle so consecutive tiles and geometry reads on the same page skip
+// repeated FPDF_LoadPage parsing. Caller must hold mu and invoke release under mu.
+func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)) {
+	if !doc.cachedPageInUse && doc.cachedPage != 0 && doc.cachedPageIndex == index {
+		doc.cachedPageInUse = true
+		return doc.cachedPage, func(keep bool) {
+			doc.cachedPageInUse = false
+			if !keep && doc.cachedPage != 0 {
+				e.closePage(doc.cachedPage)
+				doc.cachedPage = 0
+			}
+		}
+	}
+	if !doc.cachedPageInUse && doc.cachedPage != 0 {
+		e.closePage(doc.cachedPage)
+		doc.cachedPage = 0
+	}
+	page := e.loadPage(doc.handle, int32(index))
+	if page == 0 {
+		return 0, nil
+	}
+	if !doc.cachedPageInUse {
+		doc.cachedPage = page
+		doc.cachedPageIndex = index
+		doc.cachedPageInUse = true
+		return page, func(keep bool) {
+			doc.cachedPageInUse = false
+			if !keep && doc.cachedPage == page {
+				e.closePage(doc.cachedPage)
+				doc.cachedPage = 0
+			}
+		}
+	}
+	return page, func(bool) { e.closePage(page) }
 }
 
 func (e *Engine) Close(doc *Document) {
@@ -234,11 +280,13 @@ func (e *Engine) Render(ctx context.Context, doc *Document, key render.Key, back
 			pixels, err = nil, readErr
 		}
 	}()
-	page := e.loadPage(doc.handle, int32(key.Page))
+	page, releasePage := e.acquirePage(doc, key.Page)
 	if page == 0 {
 		return nil, fmt.Errorf("cannot read PDF page %d", key.Page+1)
 	}
-	defer e.closePage(page)
+	defer func() {
+		releasePage(err == nil && ctx.Err() == nil && (doc.source == nil || doc.source.err == nil))
+	}()
 	img, err := e.drawPage(ctx, page, key, background)
 	if err != nil {
 		return nil, err

@@ -71,6 +71,20 @@ func (v *Viewer) reconcilePageSemantics(node *pageNode, doc uint64, page int, bo
 		node.textEl.Remove()
 		node.textEl, node.text = ui.Element{}, ""
 	}
+	if v.zoomGesture.active() && !node.el.FocusWithin() {
+		// Defer creating links, but keep existing accessibility targets aligned with the page.
+		for i, ln := range node.links {
+			if i < len(data.Links) {
+				if r, visible := v.linkBounds(bounds, data.Links[i]); visible {
+					ln.el.Place(r.X, r.Y, r.W, r.H)
+					continue
+				}
+			}
+			ln.el.Remove()
+			delete(node.links, i)
+		}
+		return
+	}
 	var visible []visibleSemanticLink
 	minRecreate := len(data.Links)
 	for i, link := range data.Links {

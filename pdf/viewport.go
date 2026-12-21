@@ -9,14 +9,22 @@ import (
 	"github.com/gvenusleo/mygo-pdf/internal/layout"
 )
 
-// Leave a little more than one 60 Hz input interval for the next gesture event.
-const zoomSettleDelay = 18 * time.Millisecond
+const (
+	// Leave a little more than one 60 Hz input interval for the next gesture event.
+	zoomSettleDelay = 18 * time.Millisecond
+	// During a long continuous zoom, allow one bounded whole-page preview upgrade
+	// once the target resolution diverges substantially from the cached bitmap.
+	zoomMidPreviewInterval = 90 * time.Millisecond
+	zoomMidPreviewMinRatio = 1.6
+)
 
 type zoomGesture struct {
-	until      time.Time
-	x, y       float32
-	settled    bool
-	fromScroll bool
+	until         time.Time
+	lastPreviewAt time.Time
+	midPreview    rasterKey
+	x, y          float32
+	settled       bool
+	fromScroll    bool
 }
 
 func (g zoomGesture) active() bool { return !g.until.IsZero() && !g.settled }
