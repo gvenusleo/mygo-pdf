@@ -567,12 +567,11 @@ func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rast
 			continue
 		}
 		x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
-		// Snap shared tile boundaries to the device pixel grid so adjacent tiles
-		// neither seam nor blur through sub-pixel resampling.
-		x0 := snapToDevicePixel(bounds.X+float32(key.Tile.Min.X)*x, v.scale)
-		y0 := snapToDevicePixel(bounds.Y+float32(key.Tile.Min.Y)*y, v.scale)
-		x1 := snapToDevicePixel(bounds.X+float32(key.Tile.Max.X)*x, v.scale)
-		y1 := snapToDevicePixel(bounds.Y+float32(key.Tile.Max.Y)*y, v.scale)
+		// Painter snaps both images and fills to the same device pixel grid.
+		x0 := bounds.X + float32(key.Tile.Min.X)*x
+		y0 := bounds.Y + float32(key.Tile.Min.Y)*y
+		x1 := bounds.X + float32(key.Tile.Max.X)*x
+		y1 := bounds.Y + float32(key.Tile.Max.Y)*y
 		dst := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 		if frame.solid {
 			p.Fill(dst, frame.solidColor, 0)
@@ -580,13 +579,6 @@ func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rast
 		}
 		p.Image(frame.bitmap, dst, ui.FillBox)
 	}
-}
-
-func snapToDevicePixel(v float32, scale float64) float32 {
-	if scale <= 0 {
-		return v
-	}
-	return float32(math.Floor(float64(v)*scale+0.5) / scale)
 }
 
 func (v *Viewer) paintSelectionHighlight(p *ui.Painter, page int, data *geometry, bounds ui.Rect) {
