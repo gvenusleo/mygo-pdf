@@ -297,9 +297,7 @@ func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 		v.updatePageTilePreviews(i, r, frame, demand)
 		node.el.Place(r.X, r.Y, r.W, r.H)
 		v.reconcilePageError(node, i, r, frame, demand)
-		if !v.zoomGesture.active() || node.el.FocusWithin() {
-			v.reconcilePageSemantics(node, doc, i, r, frame, data)
-		}
+		v.reconcilePageSemantics(node, doc, i, r, frame, data)
 		state := v.buildPagePaintState(doc, i, r, frame, data, demand)
 		if !node.hasPainted || node.painted != state {
 			node.painted, node.hasPainted = state, true

@@ -445,6 +445,38 @@ func TestMidGesturePreviewWithPartialTileCoverage(t *testing.T) {
 	}
 }
 
+func TestPinchUpdatesExistingAccessibleLinks(t *testing.T) {
+	v := zoomTestViewer()
+	v.metadata = map[int]cachedGeometry{0: {data: &geometry{Links: []pageLink{
+		{Label: "Near", Bounds: pdfium.Rect{X: 0.15, Y: 0.15, W: 0.05, H: 0.05}},
+		{Label: "Far", Bounds: pdfium.Rect{X: 0.85, Y: 0.85, W: 0.05, H: 0.05}},
+	}}}}
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.Frame()
+	key := v.wanted[0]
+	v.applyRasterResult(key, &pageFrame{key: key, pixels: image.NewRGBA(key.Region())}, nil)
+	view.Frame()
+	near, ok := view.AccessByRole(ui.RoleLink, "Near")
+	if !ok || !near.Focusable || near.Bounds.W == 0 {
+		t.Fatal("missing near link before zoom")
+	}
+	if far, ok := view.AccessByRole(ui.RoleLink, "Far"); !ok || !far.Focusable || far.Offscreen {
+		t.Fatal("missing far link before zoom")
+	}
+
+	view.Pinch(ui.Point{X: 220, Y: 20}, 3)
+	if !v.zoomGesture.active() || v.hasSemanticLink(semanticLinkKey{v.document, 0, 1}, 0, 0) {
+		t.Fatal("expected the pinch to move the far link outside the viewport")
+	}
+	if _, ok := view.AccessByRole(ui.RoleLink, "Far"); ok {
+		t.Error("offscreen link remained accessible during zoom")
+	}
+	if got, ok := view.AccessByRole(ui.RoleLink, "Near"); !ok || !got.Focusable || math.Abs(float64(got.Bounds.W-3*near.Bounds.W)) > 0.5 {
+		t.Errorf("near link did not scale with the page: before=%v after=%v", near.Bounds, got.Bounds)
+	}
+}
+
 func TestHighDPITilesSolidAndMidGestureZoom(t *testing.T) {
 	v := zoomTestViewer()
 	v.metadata = map[int]cachedGeometry{
@@ -480,7 +512,7 @@ func TestHighDPITilesSolidAndMidGestureZoom(t *testing.T) {
 	v.metadata[0].data.Links = append(v.metadata[0].data.Links, pageLink{Bounds: pdfium.Rect{X: 0.48, Y: 0.48, W: 0.1, H: 0.05}, Page: 0})
 	view.Pinch(center, 1.05)
 	if len(node.links) != 1 {
-		t.Fatalf("reconcilePageSemantics ran during active zoom gesture: links=%d", len(node.links))
+		t.Fatalf("new link was created during active zoom: links=%d", len(node.links))
 	}
 	if len(v.wanted) != 1 || !v.wanted[0].Tile.Empty() || v.wanted[0].Size.X <= preview.Size.X {
 		t.Fatalf("expected sharper mid-gesture preview, wanted=%v (prev %v)", v.wanted, preview.Size)
