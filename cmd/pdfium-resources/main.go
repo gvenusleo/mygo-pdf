@@ -19,17 +19,17 @@ import (
 	"time"
 )
 
-const release = "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8179/"
+const release = "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8218/"
 
 type archive struct{ name, digest, library, libraryDigest string }
 
 var archives = map[string]archive{
-	"darwin/amd64":  {"mac-x64", "b29bbfe37efcad5b443fa3556c0485ec96fc1992d5b19d84df49d48fbed1d0d2", "lib/libpdfium.dylib", "8e88cab152d9ea18c1d59135ecfca2e3235ddb896c1c564cd720f9a6f08c67fc"},
-	"darwin/arm64":  {"mac-arm64", "44b7c6f55dd33454d0909728bd0adf6c86a8e141b36f07a6b6f50e228e1dfb46", "lib/libpdfium.dylib", "fa68216ccec6dbdd3b9f46d7a8c921ebfdf942dd542c8f816738b87fcd0018b8"},
-	"linux/amd64":   {"linux-x64", "b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b", "lib/libpdfium.so", "2132a56ef078b6f27ba38849ac7ea13cac80f808e9f054dc5a8450075397a393"},
-	"linux/arm64":   {"linux-arm64", "18bb6d568257b28d14f6c3b8bfb48caf73d4615b319ca4d43b424c2a03431d9f", "lib/libpdfium.so", "c7a2be4bf1a1aa601a60ff951c1fc2db9a0840d0c5cfd83cdc389b34ed16424d"},
-	"windows/amd64": {"win-x64", "836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6", "bin/pdfium.dll", "b9324fe77556753e24443b8ff1d03b39a3aa01ccd6e56e7debb82922438e8965"},
-	"windows/arm64": {"win-arm64", "9c659bf0cd9bdefcbf7ec0e4b1675c2961e0fdfd4ce097b411efd9742832fe06", "bin/pdfium.dll", "c46794087ccaa8023e7960743482820140341bf3a7a1650dec33d2af0619a114"},
+	"darwin/amd64":  {"mac-x64", "29112f4f2ea351b8285ca62dacbcbd825f184f914cbe8486b1de4a4c85013082", "lib/libpdfium.dylib", "d67854a87005b15c5cbf94731f3ae06dda8a8eb1f78046650041e1a022c9cb93"},
+	"darwin/arm64":  {"mac-arm64", "2252fbdd084c6691da6b53629c2c512fcbe04cd20baae1eae3c4fb573e59f18f", "lib/libpdfium.dylib", "508a4782b207e8f213843192a7105956e427fddde770e8a59568c3625357f9aa"},
+	"linux/amd64":   {"linux-x64", "56a043d7a70a28d990a6dad6a72c84f7587d41c5ed763c830da58e06e3fcbc3b", "lib/libpdfium.so", "b65f72ac27330bd778f737aa7f2db92d1749c67cda8e19a179d1328464e98aaa"},
+	"linux/arm64":   {"linux-arm64", "5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a", "lib/libpdfium.so", "5eff8cb60363e34823dc694fa0e11d443e0d4a51467a38ecea5c27f65cde69c0"},
+	"windows/amd64": {"win-x64", "b2618ee0062c49b784d42457f8ec9a7fa600f2068f3a3da29abed81966eae6ec", "bin/pdfium.dll", "11d98455fb929224ae006ee7ff4166acd8e251a76bd258938e8baf8a4458d710"},
+	"windows/arm64": {"win-arm64", "72514821b33ee659bbd7715ccfdd8764130045255a3220bf3081b2181d9a16de", "bin/pdfium.dll", "946005d8d03271ae96c2d7590c302d9364f3aeea22e757424c37ace9481d547b"},
 }
 
 func main() {

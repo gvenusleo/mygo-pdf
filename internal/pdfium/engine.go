@@ -12,7 +12,7 @@ import (
 	"github.com/gvenusleo/mygo-pdf/internal/render"
 )
 
-// The ABI follows the public headers for PDFium chromium/8179.
+// The ABI follows the public headers for PDFium chromium/8218.
 // An unsigned long is 64 bits on Unix LP64 and 32 bits on Windows LLP64.
 type Engine struct {
 	initLibrary     func()
