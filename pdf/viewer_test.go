@@ -175,7 +175,7 @@ func checkRefresh(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func(
 
 func checkSharpTiles(t *testing.T, v *Viewer, view *ui.Tester, updates <-chan func()) {
 	t.Helper()
-	v.setScale(2)
+	view.SetScale(2)
 	v.setZoom(4, 0, 0)
 	v.setScroll(200, 30)
 	v.redraw()
@@ -221,9 +221,7 @@ func TestGeometryOutlivesRasterAndRejectsOldDocument(t *testing.T) {
 	await(t, updates, view, func() bool { return v.document == old && v.metadata[0].data != nil })
 	data := v.metadata[0].data
 	v.removePage(0)
-	v.setScale(2)
-	v.redraw()
-	view.Frame()
+	view.SetScale(2)
 	await(t, updates, view, func() bool { return v.cache[0].frame != nil })
 	if v.metadata[0].data != data || len(v.metadataWanted) != 0 {
 		t.Fatal("evicting a raster invalidated page geometry")
@@ -569,11 +567,22 @@ func newTestView(t *testing.T, width, height float32) (*Viewer, *ui.Tester, <-ch
 	t.Helper()
 	updates := make(chan func(), 12)
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
-	t.Cleanup(func() { v.Close(); <-v.Done() })
+	t.Cleanup(func() { closeTestViewer(v, updates) })
 	view := ui.NewTester(func() { v.View() }, width, height)
 	t.Cleanup(func() { assertCleanTester(t, view) })
 	view.Frame()
 	return v, view, updates
+}
+
+func closeTestViewer(v *Viewer, updates <-chan func()) {
+	v.Close()
+	for {
+		select {
+		case <-v.Done():
+			return
+		case <-updates:
+		}
+	}
 }
 
 func assertCleanTester(t *testing.T, view *ui.Tester) {
@@ -587,6 +596,10 @@ func assertCleanTester(t *testing.T, view *ui.Tester) {
 	if s := view.StaticEffects(); len(s) > 0 {
 		t.Errorf("static effects: %v", s)
 	}
+	if m := view.DisposedMemos(); len(m) > 0 {
+		t.Errorf("disposed memo reads: %v", m)
+	}
+	view.Close()
 }
 
 func testEngine(t *testing.T) func() (*engine, error) {
@@ -660,7 +673,7 @@ func TestRasterErrorFollowsViewportDemand(t *testing.T) {
 	v.layout = fitLayout(layout.NewGeometry(v.pages), v.viewport())
 	view := ui.NewTester(func() { v.View() }, 500, 300)
 	t.Cleanup(func() { assertCleanTester(t, view) })
-	view.Frame()
+	view.SetScale(2)
 	key := v.layout.rasterKey(v.document, 0, render.FullPageResolution(v.scale))
 	v.cache[0] = cachedPage{failed: key, err: fmt.Errorf("obsolete resolution failed")}
 	v.redraw()

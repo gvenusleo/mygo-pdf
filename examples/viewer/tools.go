@@ -150,7 +150,7 @@ func (d *demo) buildOutlineRows(entries []pdf.OutlineEntry, parent string, depth
 }
 
 func (d *demo) outlineView() {
-	ui.Column().Style(s.Width(180), s.NoShrink(true), s.Height(s.Fill), s.MinHeight(0), s.Background(s.Palette.Background)).
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0), s.Background(s.Palette.Background)).
 		Label("Document outline").Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Height(32), s.PaddingX(chromeInset), s.Align(s.Center)).Children(func() {
 			ui.Text("Outline").Style(s.FontWeight(s.Semibold))
@@ -203,11 +203,10 @@ func (d *demo) outlineRow(row outlineRow) {
 		}
 		if entry.Page > 0 {
 			c := ui.Current()
-			radius := c.Theme().Radius
 			isCurrent := func() bool { return d.status.Get().Page == entry.Page }
 			btn := ui.ButtonBase().
 				Style(
-					s.Grow(1), s.MinWidth(0), s.Height(controlSize), s.PaddingX(6), s.Radius(radius), s.Justify(s.Start),
+					s.Grow(1), s.MinWidth(0), s.Height(controlSize), s.PaddingX(6), s.Radius(func() float32 { return c.Theme().Radius }), s.Justify(s.Start),
 					s.Hover(s.Background(s.Palette.SurfaceHover)),
 					s.Pressed(s.Background(s.Palette.SurfacePressed)),
 					s.When(isCurrent, s.Background(s.Palette.SurfacePressed)),

@@ -13,9 +13,10 @@ import (
 const zoomSettleDelay = 18 * time.Millisecond
 
 type zoomGesture struct {
-	until   time.Time
-	x, y    float32
-	settled bool
+	until      time.Time
+	x, y       float32
+	settled    bool
+	fromScroll bool
 }
 
 func (g zoomGesture) active() bool { return !g.until.IsZero() && !g.settled }

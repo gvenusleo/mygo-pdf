@@ -114,7 +114,7 @@ func TestContinuousZoomDefersRefinement(t *testing.T) {
 	v := zoomTestViewer()
 	view := ui.NewTester(func() { v.View() }, 900, 700)
 	t.Cleanup(func() { assertCleanTester(t, view) })
-	view.Frame()
+	view.SetScale(2)
 	// Pinch ends with a 16 ms frame, leaving 2 ms before the 18 ms zoom settle timer fires.
 	view.Pinch(ui.Point{X: 680, Y: 480}, 1.5)
 	if v.zoom != 1.5 || len(v.wanted) != 1 || v.State().Render != RenderPending {
@@ -294,6 +294,7 @@ func TestContinuousZoomEndsOnDiscreteZoomOrClear(t *testing.T) {
 	v := zoomTestViewer()
 	view := ui.NewTester(func() { v.View() }, 900, 700)
 	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.SetScale(2)
 	view.Pinch(ui.Point{X: 450, Y: 350}, 1.25)
 	v.SetZoom(2)
 	view.Frame()
@@ -348,7 +349,7 @@ func TestZoomSettlesAfterRemount(t *testing.T) {
 		ui.Show(show.Get, func() { v.View() })
 	}, 900, 700)
 	t.Cleanup(func() { assertCleanTester(t, view) })
-	view.Frame()
+	view.SetScale(2)
 	view.Pinch(ui.Point{X: 450, Y: 350}, 1.5)
 	view.Pinch(ui.Point{X: 450, Y: 350}, 1.5)
 	if !v.zoomGesture.active() {
@@ -365,6 +366,50 @@ func TestZoomSettlesAfterRemount(t *testing.T) {
 	view.Advance(100 * time.Millisecond)
 	if v.zoomGesture.active() || len(v.tileKeys) == 0 {
 		t.Fatalf("zoom did not settle after remount: active=%t tiles=%d wanted=%v", v.zoomGesture.active(), len(v.tileKeys), v.wanted)
+	}
+}
+
+func TestDisplayScaleAndScrollPhaseSettle(t *testing.T) {
+	v := zoomTestViewer()
+	view := ui.NewTester(func() { v.View() }, 900, 700)
+	t.Cleanup(func() { assertCleanTester(t, view) })
+	view.SetScale(2)
+	if v.scale != 2 || len(v.wanted) == 0 {
+		t.Fatalf("scale = %g, wanted = %v after SetScale(2)", v.scale, v.wanted)
+	}
+	sizeAt2x := v.wanted[0].Size
+	view.SetZoom(2.5)
+	if v.scale != 5 || len(v.wanted) == 0 || v.wanted[0].Size == sizeAt2x {
+		t.Fatalf("scale = %g, wanted = %v after SetZoom(2.5) at 2x (prev size %v)", v.scale, v.wanted, sizeAt2x)
+	}
+	view.SetScale(1)
+	view.SetZoom(0.5)
+	if v.scale != 0.5 {
+		t.Fatalf("scale = %g after SetZoom(0.5) at 1x, want 0.5", v.scale)
+	}
+	view.SetZoom(1)
+	view.SetScale(2)
+	pt := ui.Point{X: 450, Y: 350}
+	view.SendScroll(pt, ui.ScrollEvent{DY: -160, Precise: true, Phase: ui.ScrollBegan, Mods: ui.Cmd})
+	if !v.zoomGesture.active() {
+		t.Fatal("expected continuous zoom gesture to start on precise modifier scroll")
+	}
+	// Push the fallback timer far past SendScroll's 16 ms frame so ScrollEnded is actually tested.
+	v.zoomGesture.until = v.zoomGesture.until.Add(100 * time.Millisecond)
+	view.SendScroll(pt, ui.ScrollEvent{Precise: true, Phase: ui.ScrollEnded, Mods: ui.Cmd})
+	if v.zoomGesture.active() || len(v.tileKeys) == 0 {
+		t.Fatalf("ScrollEnded did not settle continuous zoom before timer: active=%t tiles=%d", v.zoomGesture.active(), len(v.tileKeys))
+	}
+	settledZoom := v.zoom
+	view.SendScroll(pt, ui.ScrollEvent{DY: -80, Precise: true, Momentum: true, Mods: ui.Cmd})
+	if v.zoom != settledZoom || v.zoomGesture.active() {
+		t.Fatalf("post-lift momentum altered settled zoom: %g -> %g, active=%t", settledZoom, v.zoom, v.zoomGesture.active())
+	}
+	view.Pinch(pt, 1.1)
+	v.zoomGesture.until = v.zoomGesture.until.Add(100 * time.Millisecond)
+	view.SendScroll(pt, ui.ScrollEvent{Precise: true, Phase: ui.ScrollCanceled})
+	if !v.zoomGesture.active() {
+		t.Fatal("ScrollCanceled settled an active pinch gesture")
 	}
 }
 

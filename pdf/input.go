@@ -37,6 +37,14 @@ func (v *Viewer) stopZoomGesture() {
 	v.zoomGesture = zoomGesture{}
 }
 
+func (v *Viewer) settleZoomGesture() {
+	if v.cancelZoom != nil {
+		v.cancelZoom()
+		v.cancelZoom = nil
+	}
+	v.zoomGesture.settled = true
+}
+
 func (v *Viewer) onPinch(p ui.Pinch) {
 	if len(v.pages) == 0 || p.Scale <= 0 {
 		return
@@ -45,7 +53,7 @@ func (v *Viewer) onPinch(p ui.Pinch) {
 	if c := ui.Current(); c != nil {
 		now = c.Now()
 	}
-	v.zoomContinuously(v.zoom*p.Scale, p.X, p.Y, now)
+	v.zoomContinuously(v.zoom*p.Scale, p.X, p.Y, now, false)
 	v.redraw()
 }
 
@@ -53,27 +61,48 @@ func (v *Viewer) onScroll(ev ui.ScrollEvent) bool {
 	if v.pendingNavigation != nil && (ev.DX != 0 || ev.DY != 0) {
 		v.pendingNavigation = nil
 	}
-	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.DY != 0 {
-		zoom := v.zoom * float32(math.Exp(-float64(ev.DY)/160))
-		if ev.Precise {
-			now := time.Now()
-			if c := ui.Current(); c != nil {
-				now = c.Now()
-			}
-			v.zoomContinuously(zoom, ev.X, ev.Y, now)
-		} else {
-			v.zoomImmediately(zoom, ev.X, ev.Y)
+	zoomMod := ev.Mods&(ui.Cmd|ui.Ctrl) != 0
+	endPhase := ev.Phase == ui.ScrollEnded || ev.Phase == ui.ScrollCanceled
+	if zoomMod {
+		if ev.Momentum {
+			// Ignore touchpad inertia while zooming so lifting fingers settles once.
+			return true
 		}
+		if ev.DY != 0 {
+			zoom := v.zoom * float32(math.Exp(-float64(ev.DY)/160))
+			if ev.Precise && !endPhase {
+				now := time.Now()
+				if c := ui.Current(); c != nil {
+					now = c.Now()
+				}
+				v.zoomContinuously(zoom, ev.X, ev.Y, now, true)
+			} else {
+				v.zoomImmediately(zoom, ev.X, ev.Y)
+			}
+			v.redraw()
+			return true
+		}
+		if endPhase && v.zoomGesture.active() && v.zoomGesture.fromScroll {
+			v.settleZoomGesture()
+			v.redraw()
+			return true
+		}
+		return ev.Phase == ui.ScrollBegan || ev.Phase == ui.ScrollMoved
+	}
+	if endPhase && v.zoomGesture.active() && v.zoomGesture.fromScroll {
+		v.settleZoomGesture()
 		v.redraw()
 		return true
 	}
-	v.scrollPending = false
+	if ev.DX != 0 || ev.DY != 0 {
+		v.scrollPending = false
+	}
 	return false
 }
 
-func (v *Viewer) zoomContinuously(zoom, x, y float32, now time.Time) {
+func (v *Viewer) zoomContinuously(zoom, x, y float32, now time.Time, fromScroll bool) {
 	if v.setZoom(zoom, x, y) {
-		v.zoomGesture = zoomGesture{until: now.Add(zoomSettleDelay), x: x, y: y}
+		v.zoomGesture = zoomGesture{until: now.Add(zoomSettleDelay), x: x, y: y, fromScroll: fromScroll}
 		v.scheduleZoomSettle()
 	}
 }

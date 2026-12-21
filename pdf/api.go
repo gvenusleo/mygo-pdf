@@ -101,24 +101,10 @@ func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
 	v := newViewer(win.Update, func() (*engine, error) { return resourceEngine(options.LibraryPath) })
 	v.options = options
 	v.invalidate = win.Invalidate
-	update := func() {
-		if !v.closed && v.setScale(mygo.Screen.DisplayMatching(win.Bounds()).ScaleFactor) {
-			v.redraw()
-		}
-	}
-	offDisplay := mygo.Screen.OnDisplaysChanged(update)
-	offMove, offResize := win.OnMove(update), win.OnResize(update)
-	offClose := win.OnClosed(v.Close)
-	v.unbind = func() {
-		offDisplay()
-		offMove()
-		offResize()
-		offClose()
-	}
-	// Do not call win.Bounds synchronously here: MyGo's Window.Bounds settles window
-	// presentation and mounts ui.View before NewViewer returns to its caller.
+	v.unbind = win.OnClosed(v.Close)
+	// Start with the primary display scale for pre-mount loads; once mounted,
+	// mountViewport follows Context.Scale and Context.Zoom reactively.
 	v.setScale(mygo.Screen.PrimaryDisplay().ScaleFactor)
-	win.Update(update)
 	return v, nil
 }
 

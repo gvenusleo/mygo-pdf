@@ -44,8 +44,7 @@ func measureViewer(t *testing.T, data []byte, mode string) {
 	v := newViewer(func(fn func()) { updates <- fn }, testEngine(t))
 	t.Cleanup(func() { v.Close(); <-v.Done() })
 	view := ui.NewTester(func() { v.View() }, 900, 700)
-	view.Frame()
-	v.setScale(2)
+	view.SetScale(2)
 	reader := &measuredReader{Reader: bytes.NewReader(data)}
 	readerBacked := os.Getenv("MYGO_PDF_MEASURE_SOURCE") == "reader"
 	start := time.Now()

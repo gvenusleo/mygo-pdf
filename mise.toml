@@ -1,5 +1,5 @@
 [tools]
-go = "1.27.4"
+go = "1.27.5"
 
 [tasks.skills]
 description = "Update agent skills"
@@ -12,6 +12,7 @@ run = "go run ./cmd/pdfium-resources -output=build/test-resources"
 run = "go tool mygo dev"
 
 [tasks.build]
+env = { GOFLAGS = "-tags=mygo_nowebview" }
 run = "go tool mygo build"
 
 [tasks.ci]
@@ -21,5 +22,5 @@ test -z "$(gofmt -l .)"
 go run ./cmd/pdfium-resources -output=build/test-resources
 go tool mygo vet .
 MYGO_PDF_REQUIRE_INTEGRATION=1 go test -race -count=1 ./...
-CGO_ENABLED=0 MYGO_PDF_REQUIRE_INTEGRATION=1 go test -count=1 ./...
+CGO_ENABLED=0 MYGO_PDF_REQUIRE_INTEGRATION=1 go test -tags=mygo_nowebview -count=1 ./...
 '''

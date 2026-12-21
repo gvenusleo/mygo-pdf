@@ -127,6 +127,7 @@ func (v *Viewer) mountViewport(c *ui.Context, withMenu bool) {
 		v.scrollPending = true
 		v.scrollState.ScrollTo(v.scrollX, v.scrollY)
 	}
+	v.watchWindowState(c, mount)
 	ui.OnCleanup(func() {
 		if v.mountID != mount {
 			return
@@ -146,6 +147,30 @@ func (v *Viewer) mountViewport(c *ui.Context, withMenu bool) {
 	})
 }
 
+type viewportMetrics struct {
+	scale float64
+	gap   float32
+}
+
+func (v *Viewer) watchWindowState(c *ui.Context, mount uint64) {
+	ui.Watch(func() viewportMetrics {
+		return viewportMetrics{
+			scale: float64(c.Scale().Get() * c.Zoom()),
+			gap:   c.Theme().Space(3),
+		}
+	}, func(next, _ viewportMetrics) {
+		if v.mountID != mount || v.closed {
+			return
+		}
+		scaleChanged := v.setScale(next.scale)
+		gapChanged := v.measured && v.themeGap != next.gap
+		v.themeGap = next.gap
+		if scaleChanged || gapChanged {
+			v.redraw()
+		}
+	})
+}
+
 func (v *Viewer) place(w, h float32) {
 	if !v.mounted || v.ctx == nil {
 		return
@@ -156,9 +181,8 @@ func (v *Viewer) place(w, h float32) {
 	// Observe content visibility so MyGo re-runs place when scrollEl scrolls.
 	_ = v.contentEl.Shown()
 	bounds := v.scrollEl.Bounds()
-	gap := v.ctx.Theme().Space(3)
 	if bounds.W > 0 && bounds.H > 0 {
-		v.measure(bounds.W, bounds.H, gap)
+		v.measure(bounds.W, bounds.H, v.themeGap)
 		v.resolveRefresh(true)
 	}
 	scrollLayout := v.scrollEl.LayoutBounds()
@@ -190,11 +214,7 @@ func (v *Viewer) place(w, h float32) {
 	}
 	if v.zoomGesture.active() {
 		if !v.zoomGesture.until.After(v.ctx.Now()) {
-			if v.cancelZoom != nil {
-				v.cancelZoom()
-				v.cancelZoom = nil
-			}
-			v.zoomGesture.settled = true
+			v.settleZoomGesture()
 		} else if v.cancelZoom == nil {
 			v.scheduleZoomSettle()
 		}
@@ -206,7 +226,7 @@ func (v *Viewer) place(w, h float32) {
 	v.currentDemand = demand
 	v.notify()
 
-	v.reconcilePages(first, last, hadFocus, demand)
+	v.reconcilePages(first, last, demand)
 	if lostFocusedLink {
 		v.scrollEl.Focus()
 		v.focusedLink = semanticLinkKey{}
@@ -244,34 +264,32 @@ func (v *Viewer) syncScrollOnPlace(offsetX, offsetY float32, ready bool) {
 	v.lastOffsetX, v.lastOffsetY, v.hasOffset = offsetX, offsetY, true
 }
 
-func (v *Viewer) reconcilePages(first, last int, hadFocus bool, demand pageRasterDemand) {
+func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 	v.placePass++
 	doc := v.document
-	minRecreate := last + 1
-	for i := first; i <= last; i++ {
-		node := v.pageNodes[pageNodeKey{doc, i}]
-		if node == nil || !node.el.Valid() {
-			minRecreate = i
-			break
-		}
-	}
-	var refocus semanticLinkKey
 	for key, node := range v.pageNodes {
-		if key.document != doc || key.page < first || key.page > last || key.page >= minRecreate {
-			if hadFocus && v.focusedLink.document == doc && v.focusedLink.page == key.page && key.page >= first && key.page <= last {
-				refocus = v.focusedLink
-			}
+		if key.document != doc || key.page < first || key.page > last {
 			node.el.Remove()
 			delete(v.pageNodes, key)
 		}
 	}
-	for i := first; i <= last; i++ {
+	// Create missing pages and move pages added ahead of existing children into
+	// reading order without rebuilding already-visible pages or disturbing focus.
+	var nextEl ui.Element
+	for i := last; i >= first; i-- {
 		key := pageNodeKey{doc, i}
 		node := v.pageNodes[key]
 		if node == nil || !node.el.Valid() {
 			node = v.makePageNode(doc, i)
 			v.pageNodes[key] = node
+			if nextEl.Valid() {
+				node.el.ReparentBefore(v.contentEl, nextEl)
+			}
 		}
+		nextEl = node.el
+	}
+	for i := first; i <= last; i++ {
+		node := v.pageNodes[pageNodeKey{doc, i}]
 		node.pass = v.placePass
 		r := v.layout.page(i)
 		frame := v.cache[i].frame
@@ -280,11 +298,6 @@ func (v *Viewer) reconcilePages(first, last int, hadFocus bool, demand pageRaste
 		node.el.Place(r.X, r.Y, r.W, r.H)
 		v.reconcilePageError(node, i, r, frame, demand)
 		v.reconcilePageSemantics(node, doc, i, r, frame, data)
-		if refocus.document == doc && refocus.page == i {
-			if ln := node.links[refocus.index]; ln != nil && ln.el.Valid() {
-				ln.el.Focus(ui.FocusOptions{PreventScroll: true})
-			}
-		}
 		state := v.buildPagePaintState(doc, i, r, frame, data, demand)
 		if !node.hasPainted || node.painted != state {
 			node.painted, node.hasPainted = state, true

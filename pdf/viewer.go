@@ -4,6 +4,7 @@ package pdf
 import (
 	"container/list"
 	"context"
+	"math"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -90,6 +91,7 @@ type Viewer struct {
 	width         float32
 	height        float32
 	gap           float32
+	themeGap      float32
 	zoom          float32
 	zoomGesture   zoomGesture
 	measured      bool
@@ -180,7 +182,10 @@ func (v *Viewer) ensureViewState() {
 }
 
 func (v *Viewer) setScale(scale float64) bool {
-	scale = max(1, min(4, scale))
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
+		scale = 1
+	}
+	scale = max(0.25, min(16, scale))
 	if v.scale == scale {
 		return false
 	}

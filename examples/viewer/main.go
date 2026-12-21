@@ -36,6 +36,7 @@ type demo struct {
 	findQuery      *ui.Signal[string]
 	showFind       *ui.Signal[bool]
 	showOutline    *ui.Signal[bool]
+	outlineWidth   *ui.Signal[float32]
 	outline        *ui.Signal[pdf.OutlineResult]
 	outlineLoading *ui.Signal[bool]
 	expanded       *ui.Set[string]
@@ -56,6 +57,7 @@ func newDemo() *demo {
 		findQuery:      ui.NewSignal(""),
 		showFind:       ui.NewSignal(false),
 		showOutline:    ui.NewSignal(true),
+		outlineWidth:   ui.NewSignal[float32](180),
 		outline:        ui.NewSignalFunc(pdf.OutlineResult{}, nil),
 		outlineLoading: ui.NewSignal(false),
 		expanded:       ui.NewSet[string](),
@@ -151,15 +153,21 @@ func (d *demo) view() {
 			ui.Divider()
 		})
 		d.loadStatus()
-		ui.Row().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Background(canvas)).Children(func() {
-			ui.Show(func() bool { return !d.preview.Get() && d.showOutline.Get() }, func() {
-				d.outlineView()
-				ui.Divider()
-			})
-			ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		ui.Split(d.outlineWidth, d.outlineView, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0), s.Background(canvas)).Children(func() {
 				d.viewer.View()
 			})
-		})
+		}).
+			Reset(180).
+			Collapsed(func() bool { return d.preview.Get() || !d.showOutline.Get() }).
+			LimitsFunc(func(room float32) ui.SplitLimits {
+				return ui.SplitLimits{
+					FirstMin:  140,
+					FirstMax:  max(140, min(360, room*0.45)),
+					SecondMin: 240,
+				}
+			}).
+			Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
 	})
 }
 

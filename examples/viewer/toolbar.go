@@ -45,12 +45,12 @@ func (d *demo) toolbar() {
 
 func (d *demo) pageControls() {
 	c := ui.Current()
-	radius := c.Theme().Radius
-	ui.Row().Style(s.Align(s.Center), s.Radius(radius), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+	ui.Row().Style(s.Align(s.Center), s.Radius(func() float32 { return c.Theme().Radius }), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 		toolbarButton("Previous page", leftIcon).Style(s.Height(controlSize - 2)).
 			Disabled(func() bool { return d.status.Get().Page <= 1 }).
 			OnClick(func() { d.viewer.GoToPage(d.status.Peek().Page - 1) })
 		d.pageField = ui.TextInput(d.pageEntry).
+			Keyboard(ui.KeyboardNumber).
 			OnSubmit(func() {
 				page, err := strconv.Atoi(d.pageEntry.Peek())
 				if err != nil || !d.viewer.GoToPage(page) {
@@ -79,8 +79,7 @@ func (d *demo) pageControls() {
 
 func (d *demo) zoomControls() {
 	c := ui.Current()
-	radius := c.Theme().Radius
-	ui.Row().Style(s.Align(s.Center), s.Radius(radius), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+	ui.Row().Style(s.Align(s.Center), s.Radius(func() float32 { return c.Theme().Radius }), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 		toolbarButton("Zoom out", minusIcon).Style(s.Height(controlSize - 2)).
 			Disabled(func() bool {
 				st := d.status.Get()
