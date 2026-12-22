@@ -40,26 +40,43 @@ type viewerCommandClient struct {
 func (viewerCommandClient) TextForRange(r ui.TextInputRange) (string, ui.TextInputRange) {
 	return "", ui.TextInputRange{}
 }
-func (viewerCommandClient) Selection() ui.TextInputSelection                            { return ui.TextInputSelection{} }
-func (viewerCommandClient) MarkedRange() (ui.TextInputRange, bool)                      { return ui.TextInputRange{}, false }
-func (viewerCommandClient) ReplaceText(*ui.TextInputRange, string)                      {}
+func (viewerCommandClient) Selection() ui.TextInputSelection       { return ui.TextInputSelection{} }
+func (viewerCommandClient) MarkedRange() (ui.TextInputRange, bool) { return ui.TextInputRange{}, false }
+func (c viewerCommandClient) ReplaceText(_ *ui.TextInputRange, text string) {
+	if c.v.editor != nil && c.v.editor.formTextFocused && text != "" {
+		c.v.editor.dispatchFormReplaceText(text)
+	}
+}
 func (viewerCommandClient) SetMarkedText(*ui.TextInputRange, string, ui.TextInputRange) {}
 func (viewerCommandClient) UnmarkText()                                                 {}
 func (viewerCommandClient) BoundsForRange(ui.TextInputRange) (ui.Rect, ui.TextInputRange, bool) {
 	return ui.Rect{}, ui.TextInputRange{}, false
 }
 func (viewerCommandClient) IndexForPoint(ui.Point) (int, bool) { return 0, false }
-func (viewerCommandClient) NoInputMethod() bool                { return true }
-func (viewerCommandClient) ReadOnly() bool                     { return true }
+func (c viewerCommandClient) NoInputMethod() bool {
+	return c.v.editor == nil || !c.v.editor.formTextFocused
+}
+func (c viewerCommandClient) ReadOnly() bool {
+	return c.v.editor == nil || !c.v.editor.formTextFocused
+}
 
 func (c viewerCommandClient) Command(name string, run bool) bool {
-	if name != "copy" || !c.v.hasSelection {
+	if name != "copy" {
 		return false
 	}
-	if run {
-		c.v.copySelection(c.v.ctx)
+	if c.v.hasSelection {
+		if run {
+			c.v.copySelection(c.v.ctx)
+		}
+		return true
 	}
-	return true
+	if c.v.editor != nil && c.v.editor.canCopySelected() {
+		if run {
+			c.v.editor.copySelected(c.v.ctx)
+		}
+		return true
+	}
+	return false
 }
 
 type viewportPlacer struct {
@@ -224,6 +241,9 @@ func (v *Viewer) place(w, h float32) {
 
 	demand := v.requestVisible(first, last)
 	v.currentDemand = demand
+	if v.editor != nil {
+		v.editor.ensureVisibleAnnotations(first, last)
+	}
 	v.notify()
 
 	v.reconcilePages(first, last, demand)
@@ -304,6 +324,9 @@ func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 			node.el.Repaint()
 		}
 	}
+	if v.editor != nil {
+		v.editor.reconcileInlineTextEditor(doc, first, last)
+	}
 }
 
 func (v *Viewer) buildPagePaintState(doc uint64, index int, r ui.Rect, frame *pageFrame, data *geometry, demand pageRasterDemand) pagePaintState {
@@ -330,28 +353,33 @@ func (v *Viewer) buildPagePaintState(doc uint64, index int, r ui.Rect, frame *pa
 			selLast = v.selection.Last
 		}
 	}
+	var overlayRev uint64
+	if v.editor != nil {
+		overlayRev = v.editor.overlayRev
+	}
 	return pagePaintState{
-		doc:      doc,
-		frame:    frame,
-		data:     data,
-		rotation: v.rotation,
-		w:        r.W,
-		h:        r.H,
-		deferred: demand.preview.Scale != 0,
-		tileAll:  demand.tileAll,
-		scale:    v.scale,
-		hasTiles: hasTiles,
-		tileRev:  tileRev,
-		pageX:    pageX,
-		pageY:    pageY,
-		scrollX:  scrollX,
-		scrollY:  scrollY,
-		viewW:    viewW,
-		viewH:    viewH,
-		match:    match,
-		hasSel:   hasSel,
-		selFirst: selFirst,
-		selLast:  selLast,
+		doc:        doc,
+		frame:      frame,
+		data:       data,
+		rotation:   v.rotation,
+		w:          r.W,
+		h:          r.H,
+		deferred:   demand.preview.Scale != 0,
+		tileAll:    demand.tileAll,
+		scale:      v.scale,
+		hasTiles:   hasTiles,
+		tileRev:    tileRev,
+		pageX:      pageX,
+		pageY:      pageY,
+		scrollX:    scrollX,
+		scrollY:    scrollY,
+		viewW:      viewW,
+		viewH:      viewH,
+		match:      match,
+		hasSel:     hasSel,
+		selFirst:   selFirst,
+		selLast:    selLast,
+		overlayRev: overlayRev,
 	}
 }
 
@@ -374,6 +402,9 @@ func (v *Viewer) makePageNode(doc uint64, index int) *pageNode {
 			OnHover(func(in bool) {
 				if !in {
 					cursor.Set(0)
+					if v.editor != nil {
+						v.editor.clearHoverNote(index)
+					}
 				}
 			}).
 			Draw(func(p *ui.Painter, r ui.Rect) {
@@ -424,7 +455,7 @@ func (v *Viewer) updatePageTilePreviews(page int, bounds ui.Rect, frame *pageFra
 		return
 	}
 	if len(v.tilePreviews[page]) > 0 {
-		full := v.layout.rasterKey(v.document, page, render.FullPageResolution(v.scale))
+		full := v.pageRasterKey(v.layout, page, render.FullPageResolution(v.scale))
 		if !deferred && !demand.tileAll && !v.needsTiles(page, full) && frame != nil && frame.key == full {
 			delete(v.tilePreviews, page)
 			v.tileRev++
@@ -451,6 +482,9 @@ func (v *Viewer) contextMenu(m *ui.Menu, c *ui.Context) {
 			v.copySelection(c)
 		}
 	})
+	if v.editor != nil {
+		v.editor.appendContextMenu(m, valid)
+	}
 	m.Separator()
 	m.Item(cmp.Or(labels.ZoomIn, "Zoom in")).Disabled(v.zoom >= v.maxZoom()).OnClick(func() {
 		if valid() {
@@ -490,11 +524,22 @@ func (v *Viewer) paintPage(p *ui.Painter, bounds ui.Rect, doc uint64, index int)
 		return
 	}
 	frame := v.cache[index].frame
-	v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand)
+	if v.editor != nil {
+		if base := v.editor.dragBaseForPage(doc, index); base != nil {
+			v.paintPreviewImage(p, base, bounds)
+		} else {
+			v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand)
+		}
+	} else {
+		v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand)
+	}
 	if frame != nil {
 		v.paintFindHighlight(p, index, bounds)
 		if data := v.metadata[index].data; data != nil {
 			v.paintSelectionHighlight(p, index, data, bounds)
+		}
+		if v.editor != nil {
+			v.editor.paintPageOverlay(p, index, bounds)
 		}
 	}
 }
@@ -510,7 +555,7 @@ func (v *Viewer) paintPageBitmaps(p *ui.Painter, bounds, pageRect ui.Rect, page 
 		return
 	}
 	if len(v.tilePreviews[page]) > 0 {
-		full := v.layout.rasterKey(v.document, page, render.FullPageResolution(v.scale))
+		full := v.pageRasterKey(v.layout, page, render.FullPageResolution(v.scale))
 		if deferred || demand.tileAll || v.needsTiles(page, full) || frame == nil || frame.key != full {
 			if draws, origin, pixel, ok := v.prepareTilePreview(page, pageRect, frame, current); ok {
 				paintTilePreview(p, bounds, draws, origin, pixel)

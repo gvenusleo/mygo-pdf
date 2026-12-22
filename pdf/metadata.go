@@ -9,6 +9,7 @@ import (
 type geometryKey struct {
 	document uint64
 	page     int
+	revision uint64
 }
 
 type cachedGeometry struct {
@@ -31,7 +32,7 @@ func (v *Viewer) metadataRequests(first, last int) []geometryKey {
 	for page := first; page <= last && remaining >= render.PageMetadata; page++ {
 		if _, ok := v.metadata[page]; !ok && v.layout.Geometry.Exact(page) {
 			remaining -= render.PageMetadata
-			keys = append(keys, geometryKey{v.document, page})
+			keys = append(keys, geometryKey{document: v.document, page: page, revision: v.pageRevision(page)})
 		}
 	}
 	return keys
@@ -43,7 +44,7 @@ func (v *Viewer) resetMetadata() {
 }
 
 func (v *Viewer) finishMetadata(key geometryKey, data *geometry, err error) bool {
-	if key.document != v.document || !slices.Contains(v.metadataWanted, key) {
+	if key.document != v.document || key.revision != v.pageRevision(key.page) || !slices.Contains(v.metadataWanted, key) {
 		return false
 	}
 	first, last := v.visiblePages()

@@ -77,6 +77,12 @@ type copyJob struct {
 	apply    func(string)
 }
 
+type editJob struct {
+	ctx      context.Context
+	document uint64
+	run      func(e *engine, doc *document)
+}
+
 type worker struct {
 	mu             sync.Mutex
 	wake           chan struct{}
@@ -84,6 +90,7 @@ type worker struct {
 	done           chan struct{}
 	load           *loadJob
 	copy           *copyJob
+	edits          []*editJob
 	clear          bool
 	pages          []rasterKey
 	missingBitmaps int
@@ -113,6 +120,13 @@ func (w *worker) submitLoad(job *loadJob) {
 	w.outline, w.find = nil, nil
 	w.mu.Unlock()
 	previous.releaseSource()
+	w.signal()
+}
+
+func (w *worker) submitEdit(job *editJob) {
+	w.mu.Lock()
+	w.edits = append(w.edits, job)
+	w.mu.Unlock()
 	w.signal()
 }
 
@@ -155,7 +169,7 @@ func (w *worker) reset() {
 	w.mu.Lock()
 	w.clear = true
 	previous := w.load
-	w.load, w.copy, w.pages, w.metadata = nil, nil, nil, nil
+	w.load, w.copy, w.edits, w.pages, w.metadata = nil, nil, nil, nil, nil
 	w.dimensions = nil
 	w.outline, w.find = nil, nil
 	w.missingBitmaps = 0
@@ -174,6 +188,7 @@ func (w *worker) shouldReadMetadata() bool {
 type workerTask struct {
 	load       *loadJob
 	copy       *copyJob
+	edit       *editJob
 	clear      bool
 	page       rasterKey
 	metadata   geometryKey
@@ -193,6 +208,8 @@ func (w *worker) next() (task workerTask) {
 		task.clear = true
 	case w.load != nil:
 		task.load, w.load = w.load, nil
+	case len(w.edits) > 0:
+		task.edit, w.edits = w.edits[0], w.edits[1:]
 	case w.copy != nil:
 		task.copy, w.copy = w.copy, nil
 	case w.dimensions.hasWanted():
@@ -232,7 +249,7 @@ func (w *worker) nextBatchTile(docID uint64, batch []rasterResult) (rasterKey, c
 		w.cancelPage()
 		w.cancelPage = nil
 	}
-	if w.clear || w.load != nil || w.copy != nil || w.dimensions.hasWanted() || w.shouldReadMetadata() {
+	if w.clear || w.load != nil || len(w.edits) > 0 || w.copy != nil || w.dimensions.hasWanted() || w.shouldReadMetadata() {
 		return rasterKey{}, nil, false
 	}
 	for i, key := range w.pages {
@@ -299,6 +316,8 @@ func (v *Viewer) run() {
 			doc = nil
 		case task.load != nil:
 			e, doc = v.replaceDocument(e, doc, task.load)
+		case task.edit != nil:
+			task.edit.run(e, doc)
 		case task.copy != nil:
 			v.readSelection(e, doc, task.copy)
 		case task.size.document != 0:

@@ -56,7 +56,7 @@ func (v *Viewer) tileDistanceFromZoomAnchor(key rasterKey) float64 {
 }
 
 func (v *Viewer) tileDistance(key rasterKey) int {
-	if key.Document != v.document || key.Rotation != v.rotation || key.Page >= len(v.pages) {
+	if key.Document != v.document || key.Revision != v.pageRevision(key.Page) || key.Rotation != v.rotation || key.Page >= len(v.pages) {
 		return math.MaxInt
 	}
 	page := v.layout.page(key.Page)
@@ -140,7 +140,7 @@ func (v *Viewer) visibleTiles(first, last int, all bool) []rasterKey {
 		if !v.layout.Geometry.Exact(i) {
 			continue
 		}
-		if !all && !v.needsTiles(i, v.layout.rasterKey(v.document, i, render.FullPageResolution(v.scale))) {
+		if !all && !v.needsTiles(i, v.pageRasterKey(v.layout, i, render.FullPageResolution(v.scale))) {
 			continue
 		}
 		r := v.layout.page(i)
@@ -149,10 +149,11 @@ func (v *Viewer) visibleTiles(first, last int, all bool) []rasterKey {
 		if visible.Empty() {
 			continue
 		}
+		rev := v.pageRevision(i)
 		for row := visible.Min.Y / tileSide * tileSide; row < visible.Max.Y; row += tileSide {
 			for col := visible.Min.X / tileSide * tileSide; col < visible.Max.X; col += tileSide {
 				box := image.Rect(col, row, min(size.X, col+tileSide), min(size.Y, row+tileSide))
-				keys = append(keys, rasterKey{Document: v.document, Page: i, Rotation: v.rotation, Size: size, Tile: box})
+				keys = append(keys, rasterKey{Document: v.document, Page: i, Revision: rev, Rotation: v.rotation, Size: size, Tile: box})
 				if len(keys) == maxTiles {
 					return keys
 				}

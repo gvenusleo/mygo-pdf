@@ -45,7 +45,7 @@ func (v *Viewer) applyRasterBatch(results []rasterResult) []rasterKey {
 }
 
 func (v *Viewer) storeRasterResult(key rasterKey, frame *pageFrame, err error) bool {
-	if v.document != key.Document || key.Rotation != v.rotation || !slices.Contains(v.wanted, key) {
+	if v.document != key.Document || key.Revision != v.pageRevision(key.Page) || key.Rotation != v.rotation || !slices.Contains(v.wanted, key) {
 		return false
 	}
 	if !key.Tile.Empty() {

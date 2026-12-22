@@ -1,4 +1,4 @@
-// Package pdf provides a native MyGo PDF viewer backed by PDFium.
+// Package pdf provides a native MyGo PDF viewer and opt-in in-memory editor backed by PDFium.
 package pdf
 
 import (
@@ -47,6 +47,8 @@ type Viewer struct {
 	docContext         context.Context
 	cancelDoc          context.CancelFunc
 	pages              []pageSize
+	pageRev            []uint64
+	editor             *Editor
 	wanted             []rasterKey
 	prefetch           rasterKey
 	missingBitmaps     int
@@ -119,26 +121,27 @@ type pageNode struct {
 }
 
 type pagePaintState struct {
-	doc      uint64
-	frame    *pageFrame
-	data     *geometry
-	rotation int
-	w, h     float32
-	deferred bool
-	tileAll  bool
-	scale    float64
-	hasTiles bool
-	tileRev  uint64
-	pageX    float32
-	pageY    float32
-	scrollX  float32
-	scrollY  float32
-	viewW    float32
-	viewH    float32
-	match    *pdfium.Match
-	hasSel   bool
-	selFirst textPoint
-	selLast  textPoint
+	doc        uint64
+	frame      *pageFrame
+	data       *geometry
+	rotation   int
+	w, h       float32
+	deferred   bool
+	tileAll    bool
+	scale      float64
+	hasTiles   bool
+	tileRev    uint64
+	pageX      float32
+	pageY      float32
+	scrollX    float32
+	scrollY    float32
+	viewW      float32
+	viewH      float32
+	match      *pdfium.Match
+	hasSel     bool
+	selFirst   textPoint
+	selLast    textPoint
+	overlayRev uint64
 }
 
 type linkNode struct {
@@ -208,7 +211,10 @@ func (v *Viewer) finishLoad(doc *document, plan loadPlan, frames []*pageFrame, e
 		page = 1
 	}
 	v.docContext, v.cancelDoc = context.WithCancel(context.Background())
-	v.document, v.pages = doc.ID, doc.Pages
+	v.document, v.pages, v.pageRev = doc.ID, doc.Pages, nil
+	if v.editor != nil {
+		v.editor.resetForDocument(doc.ID)
+	}
 	v.pendingNavigation, v.dimensionErrors = nil, nil
 	v.worker.startDimensions(plan, v.docContext)
 	v.hasSelection, v.pointer = false, pointerDrag{}
@@ -262,7 +268,10 @@ func (v *Viewer) clearDocument() {
 		v.cancelDoc()
 		v.docContext, v.cancelDoc = nil, nil
 	}
-	v.document, v.pages, v.wanted = 0, nil, nil
+	v.document, v.pages, v.pageRev, v.wanted = 0, nil, nil, nil
+	if v.editor != nil {
+		v.editor.resetForDocument(0)
+	}
 	v.prefetch = rasterKey{}
 	v.missingBitmaps = 0
 	v.interactionErr = nil

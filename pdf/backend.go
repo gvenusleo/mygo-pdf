@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"os"
@@ -29,6 +30,14 @@ var (
 	ErrPassword = pdfium.ErrPassword
 	// ErrLimit indicates that a PDF exceeds the input size or page count limit.
 	ErrLimit = pdfium.ErrLimit
+	// ErrNotEditable indicates that editing is disabled or no document is displayed.
+	ErrNotEditable = errors.New("viewer editing is disabled or no document is loaded")
+	// ErrPermission indicates that the PDF permissions disallow the requested edit.
+	ErrPermission = pdfium.ErrPermission
+	// ErrInvalidPage indicates a page number outside the document's bounds.
+	ErrInvalidPage = pdfium.ErrInvalidPage
+	// ErrNotFound indicates that a referenced annotation or form field does not exist.
+	ErrNotFound = pdfium.ErrNotFound
 )
 
 type (

@@ -59,12 +59,14 @@ type State struct {
 	Fit                 Fit
 	Rotation            int
 	Find                FindState
+	Edit                EditState
+	HasSelection        bool
 	Loading             bool
 	Render              RenderState
 	Err                 error
 }
 
-// Options customizes zoom, platform integration and the built-in menu labels.
+// Options customizes zoom, editing, platform integration and the built-in menu labels.
 type Options struct {
 	// MinZoom and MaxZoom bound the multiplier of the current fit scale.
 	// Zero selects 0.5 for MinZoom or 4 for MaxZoom. The range must include 1
@@ -72,6 +74,14 @@ type Options struct {
 	MinZoom, MaxZoom float32
 	// LibraryPath optionally overrides the PDFium library with an absolute path.
 	LibraryPath string
+	// Editable enables in-memory document editing through [Viewer.Editor].
+	// When false, read-only viewing skips edit state, annotation indexing, and
+	// form-fill initialization.
+	Editable bool
+	// FontResolver optionally returns TrueType/OpenType font bytes for inserted
+	// text and FreeText annotations (for example, CJK system or bundled fonts).
+	// When nil, PDFium standard fonts are used.
+	FontResolver func(family, sample string) ([]byte, error)
 	// OnLink receives validated http, https and mailto URLs on the UI thread.
 	OnLink func(string)
 	// OpenExternal adds a menu item that lets the host open the current file.
@@ -84,11 +94,19 @@ type Options struct {
 // Labels contains optional overrides for English viewer labels.
 type Labels struct {
 	Document, Page, Copy, ZoomIn, ZoomOut, FitWidth, FitPage, OpenExternal string
+	Highlight, Underline, Strikeout, DeleteAnnotation                      string
+	TextPlaceholder, NotePlaceholder, TextAnnotation, NoteAnnotation       string
 }
 
 // ChineseLabels returns Simplified Chinese viewer labels. Page is a format string.
 func ChineseLabels() Labels {
-	return Labels{Document: "PDF 页面", Page: "第 %d 页", Copy: "复制", ZoomIn: "放大", ZoomOut: "缩小", FitWidth: "适应宽度", FitPage: "适应页面", OpenExternal: "在默认应用中打开"}
+	return Labels{
+		Document: "PDF 页面", Page: "第 %d 页", Copy: "复制", ZoomIn: "放大", ZoomOut: "缩小",
+		FitWidth: "适应宽度", FitPage: "适应页面", OpenExternal: "在默认应用中打开",
+		Highlight: "高亮", Underline: "下划线", Strikeout: "删除线", DeleteAnnotation: "删除批注",
+		TextPlaceholder: "输入文字…", NotePlaceholder: "输入批注…",
+		TextAnnotation: "文本批注", NoteAnnotation: "便签批注",
+	}
 }
 
 // NewViewer binds a viewer to a window, including display changes and closure.
@@ -100,6 +118,9 @@ func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
 	}
 	v := newViewer(win.Update, func() (*engine, error) { return resourceEngine(options.LibraryPath) })
 	v.options = options
+	if options.Editable {
+		v.editor = newEditor(v)
+	}
 	v.invalidate = win.Invalidate
 	v.unbind = win.OnClosed(v.Close)
 	// Start with the primary display scale for pre-mount loads; once mounted,
@@ -191,9 +212,13 @@ func (v *Viewer) stopLoad() {
 
 // State returns the current document, viewport, load and render status.
 func (v *Viewer) State() State {
+	var edit EditState
+	if v.editor != nil {
+		edit = v.editor.state()
+	}
 	s := State{RequestGeneration: v.loadID, DisplayedGeneration: v.document, PageCount: len(v.pages), Zoom: v.zoom, Fit: v.fit,
 		MinZoom: v.minZoom(), MaxZoom: v.maxZoom(),
-		Rotation: v.rotation, Find: v.findState, Loading: v.cancelLoad != nil, Err: v.loadErr}
+		Rotation: v.rotation, Find: v.findState, Edit: edit, HasSelection: v.hasSelection, Loading: v.cancelLoad != nil, Err: v.loadErr}
 	if len(v.pages) == 0 {
 		return s
 	}
