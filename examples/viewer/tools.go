@@ -20,19 +20,25 @@ func pageLabel(page int) string {
 
 func (d *demo) changed(state pdf.State) {
 	prev := d.status.Peek()
-	if state.DisplayedGeneration != prev.DisplayedGeneration {
-		if state.DisplayedGeneration == d.openGeneration && state.DisplayedGeneration != 0 {
+	if state.DisplayedGeneration != prev.DisplayedGeneration || state.PageCount != prev.PageCount {
+		if state.DisplayedGeneration != prev.DisplayedGeneration &&
+			state.DisplayedGeneration == d.openGeneration && state.DisplayedGeneration != 0 {
 			d.displayedName.Set(d.openName)
 		}
 		d.outline.Set(pdf.OutlineResult{})
 		d.outlineID = 0
 		d.outlineLoading.Set(false)
-		d.expanded.Clear()
+		if state.DisplayedGeneration != prev.DisplayedGeneration {
+			d.expanded.Clear()
+		}
 	}
 	if state.Loading && !prev.Loading {
 		d.outlineLoading.Set(false)
 	}
 	d.status.Set(state)
+	if state.Edit.Selected != prev.Edit.Selected || state.Edit.Revision != prev.Edit.Revision {
+		d.syncSelectedAnnotation(state)
+	}
 	if d.pageField == nil || !d.pageField.Focused() {
 		d.pageEntry.Set(pageLabel(state.Page))
 	}

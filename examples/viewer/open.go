@@ -22,8 +22,11 @@ func (d *demo) openPath(path, password string) {
 	d.password.Set("")
 	d.readErr.Set(nil)
 	d.readID++
+	closed := make(chan struct{})
+	d.openClosed = closed
 	id, window := d.readID, d.window
 	go func() {
+		defer close(closed)
 		file, err := os.Open(path)
 		var info os.FileInfo
 		if err == nil {
@@ -85,6 +88,9 @@ func (d *demo) loadStatus() {
 		if st.Err != nil {
 			return loadStatusState{loadErr: st.Err.Error()}
 		}
+		if st.Edit.Err != nil {
+			return loadStatusState{loadErr: st.Edit.Err.Error()}
+		}
 		return loadStatusState{}
 	})
 	ui.Dynamic(func() {
@@ -95,8 +101,8 @@ func (d *demo) loadStatus() {
 		case st.showPassword:
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Padding(6, chromeInset)).Children(func() {
 				retry := func() { d.openPath(d.path.Peek(), d.password.Peek()) }
-				ui.TextInput(d.password).Password(true).Placeholder("PDF password").OnSubmit(retry).
-					Label("PDF password").Style(s.Height(controlSize))
+				d.passwordField = ui.TextInput(d.password).Password(true).Placeholder("PDF password").OnSubmit(retry)
+				d.passwordField.Label("PDF password").Style(s.Height(controlSize))
 				ui.PrimaryButton("Unlock").Style(s.Height(controlSize), s.PaddingX(10)).OnClick(retry)
 				ui.Button("Cancel").Style(s.Height(controlSize), s.PaddingX(10)).OnClick(func() {
 					if d.openCancel != nil {
