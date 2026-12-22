@@ -2,18 +2,18 @@
 
 [简体中文](../zh-CN/design.md)
 
-The viewer owns document display and navigation. The host supplies PDF bytes or a stable random-access source and owns file monitoring, path authorization, document generation, persistence, export and external opening. See the [integration guide](usage.md) for the host API and the [roadmap](plan.md) for upcoming work.
+The viewer owns document display, navigation and optional in-memory editing. The host supplies PDF bytes or a stable random-access source and owns file monitoring, path authorization, document generation, persistence, export policy and external opening. See the [integration guide](usage.md) for the host API and the [roadmap](plan.md) for upcoming work.
 
 ## Packages
 
 | Location | Responsibility |
 | --- | --- |
-| [`pdf`](../../pdf) | Public API, window-thread state, MyGo view and input, bitmap caches and worker scheduling |
+| [`pdf`](../../pdf) | Public viewer and editor API, window-thread state, MyGo view and input, bitmap caches and worker scheduling |
 | [`internal/layout`](../../internal/layout) | Page size indexing, viewport geometry and reading positions |
-| [`internal/pdfium`](../../internal/pdfium) | PDFium loading, platform ABI, native handles, rasterization and metadata extraction |
+| [`internal/pdfium`](../../internal/pdfium) | PDFium loading, platform ABI, native handles, rasterization, metadata extraction, editing, forms and saving |
 | [`internal/render`](../../internal/render) | Shared page dimensions, raster keys, whole-page resolution limits and cache budgets |
 | [`cmd/pdfium-resources`](../../cmd/pdfium-resources) | Verify and prepare the native libraries and notices |
-| [`examples/viewer`](../../examples/viewer) | Host-side file opening, toolbar composition and embedded preview |
+| [`examples/viewer`](../../examples/viewer) | Host-side file opening, toolbar and editing controls, atomic saving and embedded preview |
 
 The public package uses the three internal packages. `internal/layout` and `internal/pdfium` share types from `internal/render` and have no MyGo dependency.
 
@@ -48,6 +48,20 @@ Internal destinations support `XYZ`, `Fit`, `FitH`, `FitV`, `FitR`, `FitB`, `Fit
 Outline entries are scoped to the viewer and displayed generation. Search navigates to one match at a time and wraps around the document. New loads cancel outline and search work. Navigation to an unmeasured page waits for its size. A failed size read is reported through `State.Err` for a page or outline jump, or through `State.Find.Err` with the active match cleared for a search.
 
 Visible pages expose their page number, up to 8 KiB of accessible text per page where permitted, and focusable links. Keyboard and assistive activation share the pointer link routing. Text extraction follows PDFium's ordering and permission flags, and search highlights keep ordinary copying subject to those permissions.
+
+## Editing and saving
+
+Editing is opt-in through `Options.Editable`. When disabled, the viewer skips edit state, annotation indexing and form-fill initialization so read-only rendering and memory budgets are unchanged. When enabled, `Viewer.Editor` exposes an editor handle bound to the viewer's UI thread and current document generation.
+
+Editing coordinates use 1-based page numbers and displayed page points (`PagePoint` and `PageRect`, origin at the page's intrinsic top-left corner, y downward, before temporary viewer rotation). `internal/pdfium` owns the bidirectional transform between displayed page points and PDF user space across intrinsic page rotations and crop boxes.
+
+Interactive editing keeps pointer gestures responsive on the UI thread by painting temporary strokes, handles, boxes and crop frames in the page overlay without blocking on PDFium. On commit, the worker applies the edit under the process-wide PDFium gate and returns affected page indices or a page map. Per-page raster keys carry a page revision (`render.Key.Revision`) so editing one page invalidates only that page's bitmaps, tiles and metadata while keeping its previous bitmap visible until the updated frame lands. Structural page changes remap untouched page caches and rebuild layout while preserving the reading anchor.
+
+Annotations use stable identifiers stored in the PDF `/NM` entry and include text markups (highlight, underline, strikeout), notes, ink strokes, rectangles, arrows and free-text boxes. Page operations support persistent rotation, cropping, blank-page insertion, deletion, reordering, importing pages from another PDF, exporting page subsets and flattening. Content insertion supports text (with optional host-resolved TrueType/CID fonts for Unicode and CJK) and RGBA/encoded images. Interactive AcroForm fields initialize PDFium's form-fill environment lazily on editable documents, forward pointer, keyboard and text-input/IME events, and overlay `FPDF_FFLDraw` only on pages containing widgets.
+
+Undo and redo share one bounded history stack across annotations, page operations, content insertion and form values. Directly reversible operations record inverse values, while destructive operations (deleting pages, deleting pre-existing annotations, flattening or inserting page objects) back up only the affected pages into a private in-memory stash document via `FPDF_ImportPagesByIndex`. Releasing a document closes annotations, page handles, the form-fill environment, the main document and the stash document in strict order before unpinning bytes or signaling reader release.
+
+`Editor.Save` and `Editor.ExportPages` serialize through `FPDF_SaveAsCopy` or `FPDF_SaveWithVersion` to a caller-provided `io.Writer` without modifying the input source. For reader-backed local files, the host writes to a temporary file and replaces the original after releasing or swapping the reader handle. Editing enforces document permission flags and reports `Dirty`, `CanUndo`, `CanRedo`, `Tool` and `Selected` through `State` and `OnChange`.
 
 ## Native resources
 

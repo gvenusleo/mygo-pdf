@@ -76,4 +76,19 @@ Set `Options.MinZoom` and `Options.MaxZoom` when creating the viewer. Each bound
 
 Set `Options.Labels` or use `ChineseLabels()` to customize the viewer's built-in labels. The viewer closes with its window. To remove it earlier, call `Close` on the UI thread and wait on `Done` off that thread if you need to wait for native resources to be released.
 
-See the [standalone example](../../examples/viewer) for a complete host with file selection, a toolbar, bookmarks, search and a password prompt.
+## Edit and save a PDF
+
+Set `Options.Editable: true` when creating the viewer, then obtain the UI-thread editor handle with `viewer.Editor()`. Read-only viewers leave `Editable` false and incur no editing overhead.
+
+| Capability | Editor API |
+| --- | --- |
+| Interactive tools and style | `SetTool` (`ToolSelect`, `ToolHighlight`, `ToolUnderline`, `ToolStrikeout`, `ToolNote`, `ToolInk`, `ToolRect`, `ToolArrow`, `ToolTextBox`, `ToolCrop`), `ToolStyle`, `SetToolStyle`, `SelectAnnotation`, `SelectedAnnotation`, `EditingText`, `DeleteSelected` |
+| Annotations | `ReadAnnotations`, `HighlightSelection`, `AddAnnotation`, `UpdateAnnotation`, `DeleteAnnotation` |
+| Page operations | `RotatePages`, `CropPage`, `ApplyCrop`, `ResetCrop`, `InsertBlankPage`, `DeletePages`, `MovePages`, `ImportPages`, `FlattenPage` |
+| Content insertion | `InsertText` (use `Options.FontResolver` for CJK or custom TrueType/OpenType fonts), `InsertImage` (accepts `image.Image` or PNG/JPEG bytes, preserving transparency) |
+| Interactive forms (AcroForm) | Click and type directly in `ToolSelect` (including IME input), or use `ReadFormFields` and `SetFormField` |
+| Undo, redo and saving | `Undo`, `Redo`, `Save`, `ExportPages`, `MarkSaved` |
+
+Track `State.HasSelection` and `State.Edit` (`Dirty`, `CanUndo`, `CanRedo`, `Tool`, `Selected`, `SelectedPage`, `HasPendingCrop`, `Revision`, `Err`) through `OnChange`. `Save` and `ExportPages` execute in FIFO order after any queued edits and stream bytes to a caller-provided `io.Writer` without mutating the loaded input source. To overwrite a local file opened with `LoadReaderAt`, write the serialized bytes to a temporary file first, detach the reader (for example by switching to `LoadBytes` with `RefreshDocument`) once the write succeeds, wait for the release channel, and atomically rename over the target; for byte-backed documents or saving to a new path, call `MarkSaved()` to preserve undo history.
+
+See the [standalone example](../../examples/viewer) for a complete host with file selection, a toolbar, editing tools, bookmarks, search, atomic saving and a password prompt.

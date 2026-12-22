@@ -2,12 +2,13 @@
 
 [简体中文](README.zh-CN.md)
 
-MyGo PDF is a native, read-only PDF viewer you can embed in a [MyGo](https://github.com/egoist/mygo) desktop app. Use it to preview a PDF your app generates or to build a reader with your own toolbar. Refreshing a document preserves the reading position while the new pages render.
+MyGo PDF is a native PDF viewer and editor component you can embed in a [MyGo](https://github.com/egoist/mygo) desktop app. Use it to preview a PDF your app generates, or enable in-memory editing with your own toolbar for annotations, page organization, form filling and saving. Refreshing a document preserves the reading position while the new pages render.
 
 ![MyGo PDF on macOS showing the sample document, toolbar and outline](docs/images/viewer.png)
 
 - Continuous scrolling, pointer-centered zoom, fit modes and high-DPI rendering.
 - Page navigation, bookmarks, text search, rotation, text selection, copying and links.
+- Opt-in editing: highlights, underlines, strikeouts, sticky notes, ink strokes, rectangles, arrows, text boxes, page rotation/cropping/reordering/merging/flattening, text/image insertion, interactive AcroForm filling, unified undo/redo and saving.
 - In-memory PDFs and local files, with password retries and accessible page content where the PDF permits it.
 
 ## Try the viewer

@@ -76,4 +76,19 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 
 可以设置 `Options.Labels`，或用 `ChineseLabels()` 定制查看器自带的标签。窗口关闭时，查看器也会关闭。要提前移除查看器，请在 UI 线程调用 `Close`。如需确认原生资源已经释放，请在 UI 线程之外等待 `Done`。
 
-[独立示例](../../examples/viewer)展示了带文件选择、工具栏、书签、搜索和密码提示的完整宿主。
+## 编辑与保存 PDF
+
+创建查看器时设置 `Options.Editable: true`，即可在 UI 线程通过 `viewer.Editor()` 获取编辑器句柄。只读场景保持默认关闭，不会产生额外的编辑或表单开销。
+
+| 能力 | 编辑器 API |
+| --- | --- |
+| 交互工具与样式 | `SetTool`（`ToolSelect`、`ToolHighlight`、`ToolUnderline`、`ToolStrikeout`、`ToolNote`、`ToolInk`、`ToolRect`、`ToolArrow`、`ToolTextBox`、`ToolCrop`）、`ToolStyle`、`SetToolStyle`、`SelectAnnotation`、`SelectedAnnotation`、`EditingText`、`DeleteSelected` |
+| 批注 | `ReadAnnotations`、`HighlightSelection`、`AddAnnotation`、`UpdateAnnotation`、`DeleteAnnotation` |
+| 页面操作 | `RotatePages`、`CropPage`、`ApplyCrop`、`ResetCrop`、`InsertBlankPage`、`DeletePages`、`MovePages`、`ImportPages`、`FlattenPage` |
+| 内容插入 | `InsertText`（通过 `Options.FontResolver` 提供中文或自定义 TrueType/OpenType 字体）、`InsertImage`（支持 `image.Image` 或 PNG/JPEG 字节，保留透明通道） |
+| 交互式表单（AcroForm） | 在 `ToolSelect` 下直接点击并输入（支持输入法），或编程调用 `ReadFormFields` 与 `SetFormField` |
+| 撤销、重做与保存 | `Undo`、`Redo`、`Save`、`ExportPages`、`MarkSaved` |
+
+通过 `OnChange` 观察 `State.HasSelection` 与 `State.Edit`（`Dirty`、`CanUndo`、`CanRedo`、`Tool`、`Selected`、`SelectedPage`、`HasPendingCrop`、`Revision`、`Err`）。`Save` 与 `ExportPages` 会按 FIFO 顺序在已排队的编辑之后执行，并将 PDF 字节流写入调用方提供的 `io.Writer`，不会修改原始输入源。若需覆写经 `LoadReaderAt` 打开的本地文件，应先将字节写入临时文件，成功后再脱离读取器（例如用 `LoadBytes` 配合 `RefreshDocument` 切换为内存字节）、等待释放通道关闭并原子重命名；对于内存字节文档或另存为新路径，调用 `MarkSaved()` 即可保留撤销历史。
+
+[独立示例](../../examples/viewer)展示了带文件选择、工具栏、编辑工具栏、书签、搜索、原子保存和密码提示的完整宿主。
