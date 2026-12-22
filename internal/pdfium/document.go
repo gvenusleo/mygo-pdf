@@ -20,9 +20,12 @@ const MaxPDFBytes = 256 << 20
 const maxPages = 100_000
 
 var (
-	ErrInvalidPDF = errors.New("invalid PDF")
-	ErrPassword   = errors.New("PDF requires a password")
-	ErrLimit      = errors.New("PDF exceeds resource limits")
+	ErrInvalidPDF  = errors.New("invalid PDF")
+	ErrPassword    = errors.New("PDF requires a password")
+	ErrLimit       = errors.New("PDF exceeds resource limits")
+	ErrPermission  = errors.New("PDF permissions disallow this operation")
+	ErrInvalidPage = errors.New("invalid PDF page index")
+	ErrNotFound    = errors.New("PDF object not found")
 )
 
 type Document struct {
@@ -32,12 +35,27 @@ type Document struct {
 	Pages           []render.PageSize
 	copy            bool
 	accessible      bool
+	modify          bool
+	annotate        bool
+	fillForms       bool
 	source          *fileSource
 	contentAreas    map[int]Rect
 	cachedPage      uintptr
 	cachedPageIndex int
 	cachedPageInUse bool
+	stashDoc        uintptr
+	stashIDs        []uint64
+	nextStash       uint64
+	formHandle      uintptr
+	formInfo        *formFillInfo
+	formPin         runtime.Pinner
+	formTextFocused bool
+	formCursor      int32
 }
+
+func (doc *Document) CanModify() bool    { return doc != nil && doc.modify }
+func (doc *Document) CanAnnotate() bool  { return doc != nil && doc.annotate }
+func (doc *Document) CanFillForms() bool { return doc != nil && (doc.fillForms || doc.annotate) }
 
 func (e *Engine) Open(ctx context.Context, id uint64, data []byte) (*Document, error) {
 	return e.OpenBytes(ctx, id, data, "")
@@ -79,11 +97,13 @@ func (e *Engine) OpenReader(ctx context.Context, id uint64, reader io.ReaderAt, 
 
 func (e *Engine) open(ctx context.Context, doc *Document, password string, load func(*Document, *byte) (uintptr, cLong)) (*Document, error) {
 	if strings.ContainsRune(password, 0) {
+		e.releaseSource(doc)
 		return nil, fmt.Errorf("%w: password contains NUL", ErrInvalidPDF)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if err := ctx.Err(); err != nil {
+		e.releaseSource(doc)
 		return nil, err
 	}
 	runtime.LockOSThread()
@@ -91,8 +111,7 @@ func (e *Engine) open(ctx context.Context, doc *Document, password string, load 
 	doc.startRead(ctx)
 	var pass *byte
 	if password != "" {
-		buf := make([]byte, len(password)+1)
-		copy(buf, password)
+		buf := cString(password)
 		defer clear(buf)
 		pass = &buf[0]
 	}
@@ -107,7 +126,12 @@ func (e *Engine) open(ctx context.Context, doc *Document, password string, load 
 	} else {
 		err = e.readPages(ctx, doc)
 		permissions := e.userPermissions(doc.handle)
-		doc.copy, doc.accessible = permissions&16 != 0, permissions&(1<<9) != 0
+		// ISO 32000-1 Table 22 user access permission flags (0-based bit offsets).
+		doc.modify = permissions&(1<<3) != 0
+		doc.copy = permissions&(1<<4) != 0
+		doc.annotate = permissions&(1<<5) != 0
+		doc.fillForms = permissions&(1<<8) != 0
+		doc.accessible = permissions&(1<<9) != 0
 	}
 	if readErr := doc.finishRead(); readErr != nil {
 		err = readErr
@@ -169,24 +193,61 @@ func validSize(size float32) bool {
 	return size >= 0.01 && size <= 1_000_000
 }
 
+func (e *Engine) releaseSource(doc *Document) {
+	if doc != nil && doc.source != nil {
+		delete(fileSources, doc.source.token)
+		if doc.source.release != nil {
+			doc.source.release()
+		}
+		doc.source = nil
+	}
+}
+
 func (e *Engine) close(doc *Document) {
 	if doc != nil {
-		// Release any cached page handle strictly before closing the document handle.
-		if doc.cachedPage != 0 {
-			e.closePage(doc.cachedPage)
-			doc.cachedPage = 0
-			doc.cachedPageInUse = false
+		// Release form focus, page handles, and form environment strictly before closing the document.
+		e.flushCachedPage(doc)
+		if doc.formHandle != 0 && e.exitFormFill != nil {
+			e.exitFormFill(doc.formHandle)
+			doc.formHandle = 0
+			doc.formInfo = nil
+			doc.formPin.Unpin()
 		}
 		if doc.handle != 0 {
 			e.closeDocument(doc.handle)
+			doc.handle = 0
+		}
+		if doc.stashDoc != 0 {
+			e.closeDocument(doc.stashDoc)
+			doc.stashDoc = 0
+			doc.stashIDs = nil
 		}
 		doc.pin.Unpin()
-		if doc.source != nil {
-			delete(fileSources, doc.source.token)
-			doc.source.release()
-			doc.source = nil
-		}
+		e.releaseSource(doc)
 	}
+}
+
+func (e *Engine) flushCachedPage(doc *Document) {
+	if doc == nil {
+		return
+	}
+	// Blur any focused form field before closing or mutating pages to avoid dangling form state.
+	if doc.formHandle != 0 && e.formKillFocus != nil {
+		e.formKillFocus(doc.formHandle)
+	}
+	doc.formTextFocused = false
+	doc.formCursor = 0
+	if doc.cachedPage != 0 && !doc.cachedPageInUse {
+		e.closeFormPage(doc, doc.cachedPage)
+		doc.cachedPage = 0
+	}
+}
+
+func (e *Engine) closeFormPage(doc *Document, page uintptr) {
+	if doc != nil && doc.formHandle != 0 && e.formBeforeClosePage != nil {
+		e.formBeforeClosePage(page, doc.formHandle)
+	}
+	e.closePage(page)
 }
 
 // acquirePage returns a PDFium page handle, reusing the document's single-page
@@ -198,18 +259,21 @@ func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)
 		return doc.cachedPage, func(keep bool) {
 			doc.cachedPageInUse = false
 			if !keep && doc.cachedPage != 0 {
-				e.closePage(doc.cachedPage)
+				e.closeFormPage(doc, doc.cachedPage)
 				doc.cachedPage = 0
 			}
 		}
 	}
 	if !doc.cachedPageInUse && doc.cachedPage != 0 {
-		e.closePage(doc.cachedPage)
+		e.closeFormPage(doc, doc.cachedPage)
 		doc.cachedPage = 0
 	}
 	page := e.loadPage(doc.handle, int32(index))
 	if page == 0 {
 		return 0, nil
+	}
+	if doc.formHandle != 0 && e.formAfterLoadPage != nil {
+		e.formAfterLoadPage(page, doc.formHandle)
 	}
 	if !doc.cachedPageInUse {
 		doc.cachedPage = page
@@ -218,12 +282,12 @@ func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)
 		return page, func(keep bool) {
 			doc.cachedPageInUse = false
 			if !keep && doc.cachedPage == page {
-				e.closePage(doc.cachedPage)
+				e.closeFormPage(doc, doc.cachedPage)
 				doc.cachedPage = 0
 			}
 		}
 	}
-	return page, func(bool) { e.closePage(page) }
+	return page, func(bool) { e.closeFormPage(doc, page) }
 }
 
 func (e *Engine) Close(doc *Document) {
@@ -234,7 +298,7 @@ func (e *Engine) Close(doc *Document) {
 	}
 }
 
-func (e *Engine) drawPage(ctx context.Context, page uintptr, key render.Key, background bool) (*image.RGBA, error) {
+func (e *Engine) drawPage(ctx context.Context, doc *Document, page uintptr, key render.Key, background, progressive bool) (*image.RGBA, error) {
 	region := key.Region()
 	img := image.NewRGBA(image.Rectangle{Max: region.Size()})
 	width, height := int32(region.Dx()), int32(region.Dy())
@@ -254,12 +318,15 @@ func (e *Engine) drawPage(ctx context.Context, page uintptr, key render.Key, bac
 	const reverseByteOrder = 0x10
 	x, y := -int32(region.Min.X), -int32(region.Min.Y)
 	fullWidth, fullHeight := int32(key.Size.X), int32(key.Size.Y)
-	if e.HasProgressiveRendering() {
+	if progressive && e.HasProgressiveRendering() {
 		if err := e.drawProgressive(ctx, bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder, background); err != nil {
 			return nil, err
 		}
 	} else {
 		e.renderBitmap(bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
+	}
+	if doc != nil && doc.formHandle != 0 && e.fflDraw != nil && e.pageHasWidgets(page) {
+		e.fflDraw(doc.formHandle, bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
 	}
 	return img, nil
 }
@@ -287,7 +354,7 @@ func (e *Engine) Render(ctx context.Context, doc *Document, key render.Key, back
 	defer func() {
 		releasePage(err == nil && ctx.Err() == nil && (doc.source == nil || doc.source.err == nil))
 	}()
-	img, err := e.drawPage(ctx, page, key, background)
+	img, err := e.drawPage(ctx, doc, page, key, background, true)
 	if err != nil {
 		return nil, err
 	}

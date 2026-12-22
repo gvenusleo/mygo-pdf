@@ -38,10 +38,11 @@ func TileCacheBudget(width, height float32, scale float64) int {
 // PageSize holds the page dimensions in PDF points before viewer rotation.
 type PageSize struct{ Width, Height float32 }
 
-// Key identifies a raster for one document generation.
+// Key identifies a raster for one document generation and page revision.
 type Key struct {
 	Document uint64
 	Page     int
+	Revision uint64
 	Rotation int
 	Size     image.Point
 	Tile     image.Rectangle

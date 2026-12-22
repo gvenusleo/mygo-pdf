@@ -74,6 +74,96 @@ type Engine struct {
 	findClose       func(uintptr)
 	countTextRects  func(uintptr, int32, int32) int32
 	getTextRect     func(uintptr, int32, *float64, *float64, *float64, *float64) int32
+
+	// Editing, saving, and annotation symbols (loaded optionally so read-only overrides stay valid).
+	createDocument     func() uintptr
+	saveAsCopy         func(uintptr, *fileWrite, cLong) int32
+	saveWithVersion    func(uintptr, *fileWrite, cLong, int32) int32
+	importPagesByIndex func(uintptr, uintptr, *int32, cLong, int32) int32
+	deletePage         func(uintptr, int32)
+	getMediaBox        func(uintptr, *float32, *float32, *float32, *float32) int32
+	getCropBox         func(uintptr, *float32, *float32, *float32, *float32) int32
+	createAnnot        func(uintptr, int32) uintptr
+	getAnnotCount      func(uintptr) int32
+	getAnnot           func(uintptr, int32) uintptr
+	removeAnnot        func(uintptr, int32) int32
+	closeAnnot         func(uintptr)
+	annotSubtype       func(uintptr) int32
+	annotGetRect       func(uintptr, *pdfRect) int32
+	annotSetRect       func(uintptr, *pdfRect) int32
+	annotGetColor      func(uintptr, int32, *uint32, *uint32, *uint32, *uint32) int32
+	annotSetColor      func(uintptr, int32, uint32, uint32, uint32, uint32) int32
+	annotGetBorder     func(uintptr, *float32, *float32, *float32) int32
+	annotSetBorder     func(uintptr, float32, float32, float32) int32
+	annotGetFlags      func(uintptr) int32
+	annotSetFlags      func(uintptr, int32) int32
+	annotGetString     func(uintptr, *byte, *uint16, cLong) cLong
+	annotSetString     func(uintptr, *byte, *uint16) int32
+	annotSetAP         func(uintptr, int32, *uint16) int32
+	annotSetQuad       func(uintptr, uintptr, *pdfQuadPoints) int32
+	annotAppendQuad    func(uintptr, *pdfQuadPoints) int32
+	annotCountQuads    func(uintptr) uintptr
+	annotGetQuad       func(uintptr, uintptr, *pdfQuadPoints) int32
+	annotAddInkStroke  func(uintptr, *pdfPoint, uintptr) int32
+	annotRemoveInkList func(uintptr) int32
+	annotGetInkCount   func(uintptr) cLong
+	annotGetInkPath    func(uintptr, cLong, *pdfPoint, cLong) cLong
+	annotGetLine       func(uintptr, *pdfPoint, *pdfPoint) int32
+	annotObjSupported  func(int32) int32
+	annotAppendObj     func(uintptr, uintptr) int32
+	annotObjCount      func(uintptr) int32
+	annotRemoveObj     func(uintptr, int32) int32
+	createPath         func(float32, float32) uintptr
+	createRectObj      func(float32, float32, float32, float32) uintptr
+	pathMoveTo         func(uintptr, float32, float32) int32
+	pathLineTo         func(uintptr, float32, float32) int32
+	pathDrawMode       func(uintptr, int32, int32) int32
+	objSetFill         func(uintptr, uint32, uint32, uint32, uint32) int32
+	objSetStroke       func(uintptr, uint32, uint32, uint32, uint32) int32
+	objSetStrokeW      func(uintptr, float32) int32
+	objDestroy         func(uintptr)
+	createTextObj      func(uintptr, uintptr, float32) uintptr
+	loadStandardFont   func(uintptr, *byte) uintptr
+	loadFont           func(uintptr, *byte, uint32, int32, int32) uintptr
+	textSetText        func(uintptr, *uint16) int32
+	closeFont          func(uintptr)
+	objTransform       func(uintptr, float64, float64, float64, float64, float64, float64)
+	generateContent    func(uintptr) int32
+	setPageRotation    func(uintptr, int32)
+	setCropBox         func(uintptr, float32, float32, float32, float32)
+	newPage            func(uintptr, int32, float64, float64) uintptr
+	movePages          func(uintptr, *int32, cLong, int32) int32
+	flattenPage        func(uintptr, int32) int32
+
+	// Content insertion and AcroForm symbols.
+	newImageObj          func(uintptr) uintptr
+	imageSetBitmap       func(*uintptr, int32, uintptr, uintptr) int32
+	imageSetMatrix       func(uintptr, float64, float64, float64, float64, float64, float64) int32
+	pageInsertObj        func(uintptr, uintptr)
+	initFormFill         func(uintptr, *formFillInfo) uintptr
+	exitFormFill         func(uintptr)
+	fflDraw              func(uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32)
+	formAfterLoadPage    func(uintptr, uintptr)
+	formBeforeClosePage  func(uintptr, uintptr)
+	formMouseMove        func(uintptr, uintptr, int32, float64, float64) int32
+	formLButtonDown      func(uintptr, uintptr, int32, float64, float64) int32
+	formLButtonUp        func(uintptr, uintptr, int32, float64, float64) int32
+	formKeyDown          func(uintptr, uintptr, int32, int32) int32
+	formChar             func(uintptr, uintptr, int32, int32) int32
+	formReplaceSel       func(uintptr, uintptr, *uint16)
+	formSelectAll        func(uintptr, uintptr) int32
+	formKillFocus        func(uintptr) int32
+	formSetFocusedAnnot  func(uintptr, uintptr) int32
+	formSetIndexSelected func(uintptr, uintptr, int32, int32) int32
+	annotFormType        func(uintptr, uintptr) int32
+	annotFormName        func(uintptr, uintptr, *uint16, cLong) cLong
+	annotFormAltName     func(uintptr, uintptr, *uint16, cLong) cLong
+	annotFormValue       func(uintptr, uintptr, *uint16, cLong) cLong
+	annotFormFlags       func(uintptr, uintptr) int32
+	annotIsChecked       func(uintptr, uintptr) int32
+	annotOptionCount     func(uintptr, uintptr) int32
+	annotOptionLabel     func(uintptr, uintptr, int32, *uint16, cLong) cLong
+	annotOptionSelected  func(uintptr, uintptr, int32) int32
 }
 
 type library struct {
@@ -136,7 +226,15 @@ func loadEngine(path string) (*Engine, error) {
 			return nil, fmt.Errorf("missing PDFium symbol %s: %w", symbol.name, err)
 		}
 	}
-	for _, symbol := range []binding{
+	for _, symbol := range e.optionalSymbols() {
+		_ = lib.symbol(symbol.name, symbol.fn)
+	}
+	e.initLibrary()
+	return e, nil
+}
+
+func (e *Engine) optionalSymbols() []binding {
+	return []binding{
 		{"FPDFBookmark_GetFirstChild", &e.bookmarkFirst},
 		{"FPDFBookmark_GetNextSibling", &e.bookmarkNext},
 		{"FPDFBookmark_GetTitle", &e.bookmarkTitle},
@@ -160,11 +258,93 @@ func loadEngine(path string) (*Engine, error) {
 		{"FPDFText_GetLooseCharBox", &e.looseCharBox},
 		{"FPDFText_GetCharAngle", &e.charAngle},
 		{"FPDFPage_GetRotation", &e.pageRotation},
-	} {
-		_ = lib.symbol(symbol.name, symbol.fn)
+		{"FPDF_CreateNewDocument", &e.createDocument},
+		{"FPDF_SaveAsCopy", &e.saveAsCopy},
+		{"FPDF_SaveWithVersion", &e.saveWithVersion},
+		{"FPDF_ImportPagesByIndex", &e.importPagesByIndex},
+		{"FPDFPage_Delete", &e.deletePage},
+		{"FPDFPage_GetMediaBox", &e.getMediaBox},
+		{"FPDFPage_GetCropBox", &e.getCropBox},
+		{"FPDFPage_CreateAnnot", &e.createAnnot},
+		{"FPDFPage_GetAnnotCount", &e.getAnnotCount},
+		{"FPDFPage_GetAnnot", &e.getAnnot},
+		{"FPDFPage_RemoveAnnot", &e.removeAnnot},
+		{"FPDFPage_CloseAnnot", &e.closeAnnot},
+		{"FPDFAnnot_GetSubtype", &e.annotSubtype},
+		{"FPDFAnnot_GetRect", &e.annotGetRect},
+		{"FPDFAnnot_SetRect", &e.annotSetRect},
+		{"FPDFAnnot_GetColor", &e.annotGetColor},
+		{"FPDFAnnot_SetColor", &e.annotSetColor},
+		{"FPDFAnnot_GetBorder", &e.annotGetBorder},
+		{"FPDFAnnot_SetBorder", &e.annotSetBorder},
+		{"FPDFAnnot_GetFlags", &e.annotGetFlags},
+		{"FPDFAnnot_SetFlags", &e.annotSetFlags},
+		{"FPDFAnnot_GetStringValue", &e.annotGetString},
+		{"FPDFAnnot_SetStringValue", &e.annotSetString},
+		{"FPDFAnnot_SetAP", &e.annotSetAP},
+		{"FPDFAnnot_SetAttachmentPoints", &e.annotSetQuad},
+		{"FPDFAnnot_AppendAttachmentPoints", &e.annotAppendQuad},
+		{"FPDFAnnot_CountAttachmentPoints", &e.annotCountQuads},
+		{"FPDFAnnot_GetAttachmentPoints", &e.annotGetQuad},
+		{"FPDFAnnot_AddInkStroke", &e.annotAddInkStroke},
+		{"FPDFAnnot_RemoveInkList", &e.annotRemoveInkList},
+		{"FPDFAnnot_GetInkListCount", &e.annotGetInkCount},
+		{"FPDFAnnot_GetInkListPath", &e.annotGetInkPath},
+		{"FPDFAnnot_GetLine", &e.annotGetLine},
+		{"FPDFAnnot_IsObjectSupportedSubtype", &e.annotObjSupported},
+		{"FPDFAnnot_AppendObject", &e.annotAppendObj},
+		{"FPDFAnnot_GetObjectCount", &e.annotObjCount},
+		{"FPDFAnnot_RemoveObject", &e.annotRemoveObj},
+		{"FPDFPageObj_CreateNewPath", &e.createPath},
+		{"FPDFPageObj_CreateNewRect", &e.createRectObj},
+		{"FPDFPath_MoveTo", &e.pathMoveTo},
+		{"FPDFPath_LineTo", &e.pathLineTo},
+		{"FPDFPath_SetDrawMode", &e.pathDrawMode},
+		{"FPDFPageObj_SetFillColor", &e.objSetFill},
+		{"FPDFPageObj_SetStrokeColor", &e.objSetStroke},
+		{"FPDFPageObj_SetStrokeWidth", &e.objSetStrokeW},
+		{"FPDFPageObj_Destroy", &e.objDestroy},
+		{"FPDFPageObj_CreateTextObj", &e.createTextObj},
+		{"FPDFText_LoadStandardFont", &e.loadStandardFont},
+		{"FPDFText_LoadFont", &e.loadFont},
+		{"FPDFText_SetText", &e.textSetText},
+		{"FPDFFont_Close", &e.closeFont},
+		{"FPDFPageObj_Transform", &e.objTransform},
+		{"FPDFPage_GenerateContent", &e.generateContent},
+		{"FPDFPage_SetRotation", &e.setPageRotation},
+		{"FPDFPage_SetCropBox", &e.setCropBox},
+		{"FPDFPage_New", &e.newPage},
+		{"FPDF_MovePages", &e.movePages},
+		{"FPDFPage_Flatten", &e.flattenPage},
+		{"FPDFPageObj_NewImageObj", &e.newImageObj},
+		{"FPDFImageObj_SetBitmap", &e.imageSetBitmap},
+		{"FPDFImageObj_SetMatrix", &e.imageSetMatrix},
+		{"FPDFPage_InsertObject", &e.pageInsertObj},
+		{"FPDFDOC_InitFormFillEnvironment", &e.initFormFill},
+		{"FPDFDOC_ExitFormFillEnvironment", &e.exitFormFill},
+		{"FPDF_FFLDraw", &e.fflDraw},
+		{"FORM_OnAfterLoadPage", &e.formAfterLoadPage},
+		{"FORM_OnBeforeClosePage", &e.formBeforeClosePage},
+		{"FORM_OnMouseMove", &e.formMouseMove},
+		{"FORM_OnLButtonDown", &e.formLButtonDown},
+		{"FORM_OnLButtonUp", &e.formLButtonUp},
+		{"FORM_OnKeyDown", &e.formKeyDown},
+		{"FORM_OnChar", &e.formChar},
+		{"FORM_ReplaceSelection", &e.formReplaceSel},
+		{"FORM_SelectAllText", &e.formSelectAll},
+		{"FORM_ForceToKillFocus", &e.formKillFocus},
+		{"FORM_SetFocusedAnnot", &e.formSetFocusedAnnot},
+		{"FORM_SetIndexSelected", &e.formSetIndexSelected},
+		{"FPDFAnnot_GetFormFieldType", &e.annotFormType},
+		{"FPDFAnnot_GetFormFieldName", &e.annotFormName},
+		{"FPDFAnnot_GetFormFieldAlternateName", &e.annotFormAltName},
+		{"FPDFAnnot_GetFormFieldValue", &e.annotFormValue},
+		{"FPDFAnnot_GetFormFieldFlags", &e.annotFormFlags},
+		{"FPDFAnnot_IsChecked", &e.annotIsChecked},
+		{"FPDFAnnot_GetOptionCount", &e.annotOptionCount},
+		{"FPDFAnnot_GetOptionLabel", &e.annotOptionLabel},
+		{"FPDFAnnot_IsOptionSelected", &e.annotOptionSelected},
 	}
-	e.initLibrary()
-	return e, nil
 }
 
 type binding struct {
