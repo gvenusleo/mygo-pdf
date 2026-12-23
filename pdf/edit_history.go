@@ -1,15 +1,22 @@
 package pdf
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
-const maxUndoHistory = 100
+const (
+	maxUndoHistory   = 100
+	coalesceInterval = 400 * time.Millisecond
+)
 
 // historyOp represents one reversible document edit executed on the worker thread.
 type historyOp struct {
-	seq      uint64
-	undo     func(ctx context.Context, e *engine, doc *document) (editOutcome, error)
-	redo     func(ctx context.Context, e *engine, doc *document) (editOutcome, error)
-	stashIDs []uint64 // stashed pages owned by this step, dropped on eviction
+	seq         uint64
+	coalesceKey string
+	undo        func(ctx context.Context, e *engine, doc *document) (editOutcome, error)
+	redo        func(ctx context.Context, e *engine, doc *document) (editOutcome, error)
+	stashIDs    []uint64 // stashed pages owned by this step, dropped on eviction
 }
 
 // historySnapshot is a UI-thread-safe summary of the worker-owned undo/redo stack.
@@ -30,21 +37,24 @@ type editOutcome struct {
 	clearOverlay   bool
 	invalidateText bool
 	noOp           bool
+	noOpPage       int
+	noOpAnnot      AnnotationID
 }
 
 // editHistory maintains a bounded undo/redo stack and clean/dirty tracking.
 // In live viewers it is owned exclusively by the worker goroutine so mutations,
 // undo, redo, and save marks execute in strict FIFO order without stack desync.
 type editHistory struct {
-	limit      int
-	undoStack  []historyOp
-	redoStack  []historyOp
-	nextSeq    uint64
-	baseSeq    uint64
-	currentSeq uint64
-	savedSeq   uint64
-	savedValid bool
-	saveSeqs   map[uint64]uint64
+	limit          int
+	undoStack      []historyOp
+	redoStack      []historyOp
+	nextSeq        uint64
+	baseSeq        uint64
+	currentSeq     uint64
+	savedSeq       uint64
+	savedValid     bool
+	saveSeqs       map[uint64]uint64
+	lastCoalesceAt time.Time
 }
 
 func newEditHistory(limit int) editHistory {
@@ -69,11 +79,16 @@ func (h *editHistory) reset() []uint64 {
 	h.currentSeq = 0
 	h.savedSeq = 0
 	h.savedValid = true
+	h.lastCoalesceAt = time.Time{}
 	clear(h.saveSeqs)
 	return dropped
 }
 
 func (h *editHistory) push(op historyOp) (droppedStash []uint64) {
+	return h.pushAt(op, time.Now())
+}
+
+func (h *editHistory) pushAt(op historyOp, now time.Time) (droppedStash []uint64) {
 	// Discard redo branch; if the saved point was on the redo branch it is no longer reachable.
 	for _, r := range h.redoStack {
 		if h.savedValid && r.seq == h.savedSeq {
@@ -83,10 +98,30 @@ func (h *editHistory) push(op historyOp) (droppedStash []uint64) {
 	}
 	h.redoStack = nil
 
+	// Coalesce consecutive operations sharing a non-empty key within the short
+	// window unless the previous step is a saved or in-flight save checkpoint.
+	if op.coalesceKey != "" && len(h.undoStack) > 0 && !h.lastCoalesceAt.IsZero() {
+		last := &h.undoStack[len(h.undoStack)-1]
+		d := now.Sub(h.lastCoalesceAt)
+		if last.coalesceKey == op.coalesceKey &&
+			d >= 0 && d <= coalesceInterval &&
+			!(h.savedValid && h.savedSeq == last.seq) &&
+			!h.hasPendingSaveSeq(last.seq) {
+			last.redo = op.redo
+			h.lastCoalesceAt = now
+			return append(droppedStash, op.stashIDs...)
+		}
+	}
+
 	h.nextSeq++
 	op.seq = h.nextSeq
 	h.undoStack = append(h.undoStack, op)
 	h.currentSeq = op.seq
+	if op.coalesceKey != "" {
+		h.lastCoalesceAt = now
+	} else {
+		h.lastCoalesceAt = time.Time{}
+	}
 
 	if len(h.undoStack) > h.limit {
 		evicted := h.undoStack[0]
@@ -117,6 +152,7 @@ func (h *editHistory) commitUndo() {
 	op := h.undoStack[len(h.undoStack)-1]
 	h.undoStack = h.undoStack[:len(h.undoStack)-1]
 	h.redoStack = append(h.redoStack, op)
+	h.lastCoalesceAt = time.Time{}
 	if len(h.undoStack) == 0 {
 		h.currentSeq = h.baseSeq
 	} else {
@@ -139,6 +175,7 @@ func (h *editHistory) commitRedo() {
 	h.redoStack = h.redoStack[:len(h.redoStack)-1]
 	h.undoStack = append(h.undoStack, op)
 	h.currentSeq = op.seq
+	h.lastCoalesceAt = time.Time{}
 }
 
 // recordSave snapshots currentSeq for saveID when Save finishes serializing so
@@ -147,6 +184,7 @@ func (h *editHistory) recordSave(saveID uint64) {
 	if saveID == 0 {
 		return
 	}
+	h.lastCoalesceAt = time.Time{}
 	if h.saveSeqs == nil {
 		h.saveSeqs = make(map[uint64]uint64)
 	}
@@ -157,7 +195,17 @@ func (h *editHistory) recordSave(saveID uint64) {
 	h.saveSeqs[saveID] = h.currentSeq
 }
 
+func (h *editHistory) hasPendingSaveSeq(seq uint64) bool {
+	for _, s := range h.saveSeqs {
+		if s == seq {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *editHistory) markSaved(saveID uint64) {
+	h.lastCoalesceAt = time.Time{}
 	if saveID == 0 {
 		h.savedSeq = h.currentSeq
 		h.savedValid = true

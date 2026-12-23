@@ -29,6 +29,7 @@ func (d *demo) changed(state pdf.State) {
 		d.outline.Set(pdf.OutlineResult{})
 		d.outlineID = 0
 		d.outlineLoading.Set(false)
+		d.cancelOverlayEdit()
 		if state.DisplayedGeneration != prev.DisplayedGeneration {
 			d.expanded.Clear()
 			d.docMeta.Set(pdf.DocumentMetadata{})

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -895,18 +896,14 @@ func TestEditDiagnoseAllReleaseTransitions(t *testing.T) {
 	}
 }
 
-func TestEditInlineTextBoxAlignment(t *testing.T) {
+func TestEditHostOverlayTextBoxAlignment(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		w, h     float32
-		fit      Fit
-		dragFrom ui.Point
-		dragTo   ui.Point
-		text     string
+		name string
+		rect PageRect
+		text string
 	}{
-		{"FitPage_SingleLine", 860, 660, FitPage, ui.Point{X: 80, Y: 100}, ui.Point{X: 240, Y: 150}, "HELLO"},
-		{"FitPage_MultiLine", 860, 660, FitPage, ui.Point{X: 80, Y: 100}, ui.Point{X: 240, Y: 180}, "HELLO\nWORLD"},
-		{"FitPage_RightEdgeSmall", 860, 660, FitPage, ui.Point{X: 390, Y: 100}, ui.Point{X: 430, Y: 118}, "EDGE"},
+		{"FitPage_SingleLine", PageRect{X: 80, Y: 100, W: 180, H: 50}, "HELLO"},
+		{"FitPage_MultiLine", PageRect{X: 80, Y: 100, W: 180, H: 80}, "HELLO\nWORLD"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			loader := testEngine(t)
@@ -914,9 +911,32 @@ func TestEditInlineTextBoxAlignment(t *testing.T) {
 			v := newViewer(func(fn func()) { updates <- fn }, loader)
 			v.options.Editable = true
 			v.editor = newEditor(v)
-			v.SetFit(tc.fit)
+			v.SetFit(FitPage)
+			showOverlay := ui.NewSignal(true)
+			textSig := ui.NewSignal(tc.text)
+			const fontSize = float32(16)
+			v.options.Overlay = func() {
+				ui.Show(showOverlay.Get, func() {
+					ta := ui.TextArea(textSig)
+					ta.Style(
+						s.Position(s.Absolute),
+						s.MinWidth(0), s.MinHeight(0),
+						s.Left(func() float32 { vr, _, _ := v.PageRectToOverlay(1, tc.rect); return vr.X - 1.5 }),
+						s.Top(func() float32 { vr, _, _ := v.PageRectToOverlay(1, tc.rect); return vr.Y - 1.5 }),
+						s.Width(func() float32 { vr, _, _ := v.PageRectToOverlay(1, tc.rect); return vr.W + 3 }),
+						s.Height(func() float32 { vr, _, _ := v.PageRectToOverlay(1, tc.rect); return vr.H + 3 }),
+						s.Background(s.Palette.Surface),
+						s.TextColor(s.RGB(220, 20, 20)),
+						s.FontSize(func() float32 { _, sc, _ := v.PageRectToOverlay(1, tc.rect); return max(float32(4), fontSize*sc) }),
+						s.LineHeight(1.25),
+						s.Padding(func() float32 { _, sc, _ := v.PageRectToOverlay(1, tc.rect); return 4 * sc }),
+						s.BorderWidth(1.5),
+						s.BorderColor(s.Palette.Accent),
+					)
+				})
+			}
 			t.Cleanup(func() { v.Close(); <-v.Done() })
-			view := ui.NewTester(func() { v.View() }, tc.w, tc.h)
+			view := ui.NewTester(func() { v.View() }, 860, 660)
 			t.Cleanup(func() { view.Close() })
 			view.Frame()
 			v.LoadBytes(t.Context(), blankTestPDF(595, 842), OpenDocument)
@@ -928,22 +948,21 @@ func TestEditInlineTextBoxAlignment(t *testing.T) {
 				t.Fatal("Page 1 not found")
 			}
 			area := image.Rect(int(pageRect.X)+2, int(pageRect.Y)+2, int(pageRect.X+pageRect.W)-2, int(pageRect.Y+pageRect.H)-2)
-
-			ed := v.Editor()
-			ed.SetTool(ToolTextBox)
-			ed.SetToolStyle(ToolStyle{Color: RGBA{R: 220, G: 20, B: 20, A: 255}, FontSize: 16})
-			ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: tc.dragFrom.X, Y: tc.dragFrom.Y, Window: ui.Point{X: pageRect.X + tc.dragFrom.X, Y: pageRect.Y + tc.dragFrom.Y}, Button: 0})
-			ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerMove, X: tc.dragTo.X, Y: tc.dragTo.Y, Window: ui.Point{X: pageRect.X + tc.dragTo.X, Y: pageRect.Y + tc.dragTo.Y}, Button: 0})
-			ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: tc.dragTo.X, Y: tc.dragTo.Y, Window: ui.Point{X: pageRect.X + tc.dragTo.X, Y: pageRect.Y + tc.dragTo.Y}, Button: 0})
-			view.Frame()
-			if !ed.inlineEdit.active {
-				t.Fatal("inlineEdit not active")
-			}
-			ed.inlineEdit.signal.Set(tc.text)
-			view.Frame()
 			inlineBox := shapeBoundsInRect(view.Image(), area)
 
-			ed.commitInlineText()
+			ed := v.Editor()
+			showOverlay.Set(false)
+			spec := AnnotationSpec{
+				Kind: AnnotationTextBox, Rect: tc.rect,
+				Color: RGBA{R: 220, G: 20, B: 20, A: 255}, FontSize: fontSize, Contents: tc.text,
+			}
+			id, err := ed.AddAnnotation(t.Context(), 1, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ed.armPendingCreate(0, id, spec)
+			ed.overlayRev++
+			v.redraw()
 			view.Frame()
 			previewBox := shapeBoundsInRect(view.Image(), area)
 
@@ -953,10 +972,16 @@ func TestEditInlineTextBoxAlignment(t *testing.T) {
 			view.Frame()
 			finalBox := shapeBoundsInRect(view.Image(), area)
 
-			t.Logf("%s: inline=%v preview=%v final=%v (scale=%.3f)", tc.name, inlineBox, previewBox, finalBox, v.layout.Scale)
+			t.Logf("%s: hostOverlay=%v preview=%v final=%v", tc.name, inlineBox, previewBox, finalBox)
+			if inlineBox.Empty() || previewBox.Empty() || finalBox.Empty() {
+				t.Fatalf("%s empty bounds: hostOverlay=%v preview=%v final=%v", tc.name, inlineBox, previewBox, finalBox)
+			}
 			if absDiff(inlineBox.Min.X, finalBox.Min.X) > 2 || absDiff(inlineBox.Min.Y, finalBox.Min.Y) > 2 ||
 				absDiff(inlineBox.Max.Y, finalBox.Max.Y) > 3 {
-				t.Errorf("%s shifted: inline=%v preview=%v final=%v", tc.name, inlineBox, previewBox, finalBox)
+				t.Errorf("%s shifted: hostOverlay=%v preview=%v final=%v", tc.name, inlineBox, previewBox, finalBox)
+			}
+			if absDiff(previewBox.Min.X, finalBox.Min.X) > 3 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 3 {
+				t.Errorf("%s preview shifted: preview=%v final=%v", tc.name, previewBox, finalBox)
 			}
 		})
 	}
@@ -994,6 +1019,55 @@ func TestEditSystematicVisualAudit(t *testing.T) {
 			}
 		})
 	}
+
+	// 1b. Smooth curved Ink arc must not visibly flatten or deform on pointer release.
+	t.Run("Ink_CurvedArcNoDeform", func(t *testing.T) {
+		v, ed, view, updates := newEditableTestViewer(t, 1)
+		v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+		await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+		view.Frame()
+		pageRect, _ := view.Find("Page 1")
+		area := image.Rect(int(pageRect.X)+2, int(pageRect.Y)+2, int(pageRect.X+pageRect.W)-2, int(pageRect.Y+pageRect.H)-2)
+
+		ed.SetTool(ToolInk)
+		ed.SetToolStyle(ToolStyle{Color: RGBA{R: 220, G: 20, B: 20, A: 255}, StrokeWidth: 2})
+		const steps = 24
+		cx, cy, r := float32(150), float32(160), float32(45)
+		for i := range steps + 1 {
+			ang := float64(i) / float64(steps) * math.Pi
+			x := cx + r*float32(math.Cos(ang))
+			y := cy + r*float32(math.Sin(ang))
+			kind := ui.PointerMove
+			if i == 0 {
+				kind = ui.PointerPress
+			}
+			ed.onPagePointer(0, ui.PointerEvent{Kind: kind, X: x, Y: y, Window: ui.Point{X: pageRect.X + x, Y: pageRect.Y + y}, Button: 0})
+		}
+		view.Frame()
+		previewImg := view.Image()
+		previewBox := shapeBoundsInRect(previewImg, area)
+
+		endX, endY := cx-r, cy
+		ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: endX, Y: endY, Window: ui.Point{X: pageRect.X + endX, Y: pageRect.Y + endY}, Button: 0})
+		view.Frame()
+		lingerBox := shapeBoundsInRect(view.Image(), area)
+		await(t, updates, view, func() bool {
+			return v.State().Edit.Revision == 1 && v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 1
+		})
+		view.Frame()
+		finalBox := shapeBoundsInRect(view.Image(), area)
+		t.Logf("Ink curved arc: preview=%v linger=%v final=%v", previewBox, lingerBox, finalBox)
+		if previewBox.Empty() || lingerBox.Empty() || finalBox.Empty() {
+			t.Fatalf("Ink arc empty bounds: preview=%v linger=%v final=%v", previewBox, lingerBox, finalBox)
+		}
+		if lingerBox != previewBox {
+			t.Errorf("Ink arc deformed on release thinning: preview=%v linger=%v", previewBox, lingerBox)
+		}
+		if absDiff(previewBox.Min.X, finalBox.Min.X) > 1 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 1 ||
+			absDiff(previewBox.Max.X, finalBox.Max.X) > 1 || absDiff(previewBox.Max.Y, finalBox.Max.Y) > 1 {
+			t.Errorf("Ink arc shifted between preview and PDFium: preview=%v final=%v", previewBox, finalBox)
+		}
+	})
 
 	// 2. ToolImage preview vs PDFium render at 0 deg and 90 deg rotation.
 	for _, rot := range []int{0, 1} {
@@ -1095,8 +1169,8 @@ func TestEditSystematicVisualAudit(t *testing.T) {
 			if previewBox.Empty() || finalBox.Empty() {
 				t.Fatalf("%s empty box: preview=%v final=%v", tc.name, previewBox, finalBox)
 			}
-			if absDiff(previewBox.Min.X, finalBox.Min.X) > 4 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 4 ||
-				absDiff(previewBox.Max.X, finalBox.Max.X) > 4 || absDiff(previewBox.Max.Y, finalBox.Max.Y) > 4 {
+			if absDiff(previewBox.Min.X, finalBox.Min.X) > 1 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 1 ||
+				absDiff(previewBox.Max.X, finalBox.Max.X) > 1 || absDiff(previewBox.Max.Y, finalBox.Max.Y) > 1 {
 				t.Errorf("%s mismatch: preview=%v final=%v", tc.name, previewBox, finalBox)
 			}
 		})
@@ -1119,20 +1193,21 @@ func TestEditSystematicVisualAudit(t *testing.T) {
 		pageRect, _ := view.Find("Page 1")
 		area := image.Rect(int(pageRect.X)+2, int(pageRect.Y)+2, int(pageRect.X+pageRect.W)-2, int(pageRect.Y+pageRect.H)-2)
 
-		ed.SetTool(ToolTextBox)
-		ed.SetToolStyle(ToolStyle{Color: RGBA{R: 220, G: 20, B: 20, A: 255}, FontSize: 24})
-		ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: 60, Y: 80, Window: ui.Point{X: pageRect.X + 60, Y: pageRect.Y + 80}, Button: 0})
-		ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerMove, X: 260, Y: 160, Window: ui.Point{X: pageRect.X + 260, Y: pageRect.Y + 160}, Button: 0})
-		ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: 260, Y: 160, Window: ui.Point{X: pageRect.X + 260, Y: pageRect.Y + 160}, Button: 0})
-		view.Frame()
 		sampleText := "ABC 24pt"
 		if len(fontBytes) > 0 {
 			sampleText = "你好世界"
 		}
-		ed.inlineEdit.signal.Set(sampleText)
-		view.Frame()
-		inlineBox := shapeBoundsInRect(view.Image(), area)
-		ed.commitInlineText()
+		spec := AnnotationSpec{
+			Kind: AnnotationTextBox, Rect: PageRect{X: 80, Y: 100, W: 240, H: 90},
+			Color: RGBA{R: 220, G: 20, B: 20, A: 255}, FontSize: 24, Contents: sampleText,
+		}
+		id, err := ed.AddAnnotation(t.Context(), 1, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed.armPendingCreate(0, id, spec)
+		ed.overlayRev++
+		v.redraw()
 		view.Frame()
 		previewBox := shapeBoundsInRect(view.Image(), area)
 		await(t, updates, view, func() bool {
@@ -1140,9 +1215,12 @@ func TestEditSystematicVisualAudit(t *testing.T) {
 		})
 		view.Frame()
 		finalBox := shapeBoundsInRect(view.Image(), area)
-		t.Logf("TextBox %q (24pt): inline=%v preview=%v final=%v", sampleText, inlineBox, previewBox, finalBox)
-		if absDiff(inlineBox.Min.X, finalBox.Min.X) > 3 || absDiff(inlineBox.Min.Y, finalBox.Min.Y) > 4 {
-			t.Errorf("TextBox %q shifted: inline=%v preview=%v final=%v", sampleText, inlineBox, previewBox, finalBox)
+		t.Logf("TextBox %q (24pt): preview=%v final=%v", sampleText, previewBox, finalBox)
+		if previewBox.Empty() || finalBox.Empty() {
+			t.Fatalf("TextBox %q empty bounds: preview=%v final=%v", sampleText, previewBox, finalBox)
+		}
+		if absDiff(previewBox.Min.X, finalBox.Min.X) > 3 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 4 {
+			t.Errorf("TextBox %q shifted: preview=%v final=%v", sampleText, previewBox, finalBox)
 		}
 	})
 
@@ -1175,4 +1253,564 @@ func TestEditSystematicVisualAudit(t *testing.T) {
 			t.Errorf("Arrow near left edge jumped horizontally on vertical drag: origX=%.1f liveX=%.1f", a.LineStart.X, live.LineStart.X)
 		}
 	})
+}
+
+func TestCustomContextMenuAndCopySelection(t *testing.T) {
+	v, ed, view, updates := newEditableTestViewer(t, 1)
+	await(t, updates, view, func() bool { return v.metadata[0].data != nil && len(v.metadata[0].data.Chars) >= 5 })
+	pageRect, ok := view.Find("Page 1")
+	if !ok {
+		t.Fatal("Page 1 not found")
+	}
+
+	// Select both text and an annotation so default-menu checks verify that
+	// hardcoded editing entries are genuinely absent even when both are active.
+	id, err := ed.AddAnnotation(t.Context(), 1, AnnotationSpec{
+		Kind:  AnnotationRect,
+		Rect:  PageRect{X: 20, Y: 20, W: 50, H: 40},
+		Color: RGBA{R: 220, G: 20, B: 20, A: 255},
+	})
+	if err != nil {
+		t.Fatalf("AddAnnotation: %v", err)
+	}
+	await(t, updates, view, func() bool { return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 })
+	ed.SelectAnnotation(id)
+	v.selection = textRange{First: textPoint{Page: 0, Index: 0}, Last: textPoint{Page: 0, Index: 4}}
+	v.hasSelection = true
+
+	// 1. Default context menu contains read-only items without hardcoded edit items.
+	view.RightClickAt(ui.Point{X: pageRect.X + 40, Y: pageRect.Y + 40})
+	defaultItems := view.Menu()
+	if len(defaultItems) == 0 {
+		t.Fatal("default context menu was empty")
+	}
+	for _, item := range defaultItems {
+		if item == "Highlight" || item == "Delete annotation" {
+			t.Fatalf("default context menu should not include hardcoded edit item %q: %v", item, defaultItems)
+		}
+	}
+	view.CloseMenu()
+
+	// 2. Host Options.ContextMenu replaces the built-in menu and can call Viewer.CopySelection.
+	customCalled := false
+	v.options.ContextMenu = func(m *ui.Menu) {
+		customCalled = true
+		m.Item("Host Copy").OnClick(v.CopySelection)
+	}
+	view.RightClickAt(ui.Point{X: pageRect.X + 40, Y: pageRect.Y + 40})
+	if !customCalled {
+		t.Fatal("custom Options.ContextMenu was not invoked")
+	}
+	got := view.Menu()
+	if len(got) != 1 || got[0] != "Host Copy" {
+		t.Fatalf("custom context menu items = %v, want [Host Copy]", got)
+	}
+	if err := view.ChooseMenuItem("Host Copy"); err != nil {
+		t.Fatalf("ChooseMenuItem: %v", err)
+	}
+	await(t, updates, view, func() bool { return view.Clipboard() != "" })
+	if !strings.Contains(view.Clipboard(), "Hello") {
+		t.Fatalf("Viewer.CopySelection copied %q, want substring Hello", view.Clipboard())
+	}
+
+	// 3. No-op Options.ContextMenu suppresses the menu cleanly.
+	v.options.ContextMenu = func(*ui.Menu) {}
+	view.RightClickAt(ui.Point{X: pageRect.X + 40, Y: pageRect.Y + 40})
+	if items := view.Menu(); len(items) != 0 {
+		t.Fatalf("no-op Options.ContextMenu produced items %v", items)
+	}
+}
+
+func TestEditAuditAdditionalFixes(t *testing.T) {
+	// 1. 1pt Line and Arrow honor StrokeWidth=1 (no 1.5pt floor jump between drag/preview and PDFium).
+	for _, tc := range []struct {
+		name string
+		tool Tool
+	}{
+		{"Line_1pt", ToolLine},
+		{"Arrow_1pt", ToolArrow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, ed, view, updates := newEditableTestViewer(t, 1)
+			v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+			await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+			view.Frame()
+			pageRect, _ := view.Find("Page 1")
+			area := image.Rect(int(pageRect.X)+2, int(pageRect.Y)+2, int(pageRect.X+pageRect.W)-2, int(pageRect.Y+pageRect.H)-2)
+
+			ed.SetTool(tc.tool)
+			ed.SetToolStyle(ToolStyle{Color: RGBA{R: 220, G: 20, B: 20, A: 255}, StrokeWidth: 1})
+			ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: 60, Y: 100, Window: ui.Point{X: pageRect.X + 60, Y: pageRect.Y + 100}, Button: 0})
+			ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerMove, X: 200, Y: 180, Window: ui.Point{X: pageRect.X + 200, Y: pageRect.Y + 180}, Button: 0})
+			view.Frame()
+			previewBox := shapeBoundsInRect(view.Image(), area)
+
+			ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: 200, Y: 180, Window: ui.Point{X: pageRect.X + 200, Y: pageRect.Y + 180}, Button: 0})
+			await(t, updates, view, func() bool {
+				return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 &&
+					v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 1
+			})
+			if got := ed.annots[0][0].StrokeWidth; math.Abs(float64(got-1)) > 0.05 {
+				t.Fatalf("%s StrokeWidth = %.2f, want 1.0", tc.name, got)
+			}
+			view.Frame()
+			finalBox := shapeBoundsInRect(view.Image(), area)
+			if previewBox.Empty() || finalBox.Empty() {
+				t.Fatalf("%s empty bounds: preview=%v final=%v", tc.name, previewBox, finalBox)
+			}
+			if absDiff(previewBox.Min.X, finalBox.Min.X) > 2 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 2 ||
+				absDiff(previewBox.Max.X, finalBox.Max.X) > 2 || absDiff(previewBox.Max.Y, finalBox.Max.Y) > 2 {
+				t.Errorf("%s preview vs PDFium mismatch: preview=%v final=%v", tc.name, previewBox, finalBox)
+			}
+		})
+	}
+
+	// 2. Updating Arrow StrokeWidth without an explicit Rect recomputes bounding Rect so arrowheads aren't clipped.
+	t.Run("ArrowStrokeWidthUpdateExpandsRect", func(t *testing.T) {
+		v, ed, view, updates := newEditableTestViewer(t, 1)
+		v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+		await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+		view.Frame()
+		pageRect, _ := view.Find("Page 1")
+		area := image.Rect(int(pageRect.X)+2, int(pageRect.Y)+2, int(pageRect.X+pageRect.W)-2, int(pageRect.Y+pageRect.H)-2)
+
+		id, err := ed.AddAnnotation(t.Context(), 1, AnnotationSpec{
+			Kind:        AnnotationArrow,
+			LineStart:   PagePoint{X: 60, Y: 200},
+			LineEnd:     PagePoint{X: 220, Y: 200},
+			Color:       RGBA{R: 220, G: 20, B: 20, A: 255},
+			StrokeWidth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		await(t, updates, view, func() bool {
+			return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 &&
+				v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 1
+		})
+		origRect := ed.annots[0][0].Rect
+		view.Frame()
+		origPixels := shapeBoundsInRect(view.Image(), area)
+
+		newWidth := float32(6)
+		if err := ed.UpdateAnnotation(t.Context(), 1, id, AnnotationPatch{StrokeWidth: &newWidth}); err != nil {
+			t.Fatal(err)
+		}
+		await(t, updates, view, func() bool {
+			return v.State().Edit.Revision == 2 && len(ed.annots[0]) == 1 &&
+				v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 2
+		})
+		updatedRect := ed.annots[0][0].Rect
+		view.Frame()
+		updatedPixels := shapeBoundsInRect(view.Image(), area)
+
+		if updatedRect.H <= origRect.H+10 {
+			t.Fatalf("Arrow Rect did not expand for thicker stroke: orig=%+v updated=%+v", origRect, updatedRect)
+		}
+		if updatedPixels.Dy() <= origPixels.Dy()+8 {
+			t.Fatalf("Arrow rendered arrowhead appears clipped: origPx=%v updatedPx=%v", origPixels, updatedPixels)
+		}
+	})
+
+	// 3. Shift-constrained Rect and Line dragged past page edge keep exact 1:1 / 45deg ratio inside bounds.
+	t.Run("ShiftConstrainedAtPageEdge", func(t *testing.T) {
+		limit := pageSize{Width: 300, Height: 400}
+
+		// Rect starting near right edge dragged far down-right: must stay square and inside page.
+		start := PagePoint{X: 250, Y: 100}
+		end := snapShapePoint(ToolRect, start, PagePoint{X: 380, Y: 280}, limit)
+		if end.X < 0 || end.X > limit.Width+1e-3 || end.Y < 0 || end.Y > limit.Height+1e-3 {
+			t.Fatalf("snapped Rect point out of page bounds: %+v", end)
+		}
+		if math.Abs(float64(math.Abs(float64(end.X-start.X))-math.Abs(float64(end.Y-start.Y)))) > 0.1 {
+			t.Fatalf("snapped Rect lost 1:1 ratio at page edge: start=%+v end=%+v", start, end)
+		}
+
+		// Line starting near bottom-right dragged at ~45 deg past right edge: must stay 45 deg and inside page.
+		lineEnd := snapShapePoint(ToolLine, PagePoint{X: 250, Y: 100}, PagePoint{X: 400, Y: 240}, limit)
+		if lineEnd.X < 0 || lineEnd.X > limit.Width+1e-3 || lineEnd.Y < 0 || lineEnd.Y > limit.Height+1e-3 {
+			t.Fatalf("snapped Line point out of page bounds: %+v", lineEnd)
+		}
+		dx, dy := math.Abs(float64(lineEnd.X-250)), math.Abs(float64(lineEnd.Y-100))
+		if math.Abs(dx-dy) > 0.1 {
+			t.Fatalf("snapped 45deg Line lost angle at page edge: dx=%.2f dy=%.2f", dx, dy)
+		}
+	})
+
+	// 4. Non-proportional resize handle dragged to page corner stays clamped within page bounds.
+	t.Run("ResizeHandleClampedAtPageEdge", func(t *testing.T) {
+		v, ed, view, updates := newEditableTestViewer(t, 1)
+		v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+		await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+		view.Frame()
+
+		orig := PageRect{X: 240, Y: 340, W: 60, H: 60}
+		drag := editDragState{
+			mode:     dragResizeAnnot,
+			page:     0,
+			handle:   handleNW,
+			origRect: orig,
+			preview:  orig,
+		}
+		// Dragging NW handle past the bottom-right corner would invert the rect;
+		// the 8pt minimum width/height must still stay inside [0,300] x [0,400].
+		ed.applyDragPoint(0, &drag, PagePoint{X: 350, Y: 450}, false)
+		r := drag.preview
+		if r.X < 0 || r.Y < 0 || r.X+r.W > 300.01 || r.Y+r.H > 400.01 {
+			t.Fatalf("resized rect escaped page bounds: %+v", r)
+		}
+		if r.W > 10 || r.H > 10 {
+			t.Fatalf("expected NW handle drag to shrink rect to min size, got %+v", r)
+		}
+	})
+
+	// 5. Multi-line TextBox preview uses 1.25 line-height matching PDFium.
+	t.Run("TextBoxMultiLinePreviewParity", func(t *testing.T) {
+		v, ed, view, updates := newEditableTestViewer(t, 1)
+		v.LoadBytes(t.Context(), blankTestPDF(595, 842), OpenDocument)
+		await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+		view.Frame()
+		pageRect, _ := view.Find("Page 1")
+		area := image.Rect(int(pageRect.X)+2, int(pageRect.Y)+2, int(pageRect.X+pageRect.W)-2, int(pageRect.Y+pageRect.H)-2)
+
+		spec := AnnotationSpec{
+			Kind: AnnotationTextBox, Rect: PageRect{X: 80, Y: 80, W: 220, H: 220},
+			Color: RGBA{R: 220, G: 20, B: 20, A: 255}, FontSize: 16,
+			Contents: "LINE 1\nLINE 2\nLINE 3\nLINE 4\nLINE 5",
+		}
+		id, err := ed.AddAnnotation(t.Context(), 1, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed.armPendingCreate(0, id, spec)
+		ed.overlayRev++
+		v.redraw()
+		view.Frame()
+		previewBox := shapeBoundsInRect(view.Image(), area)
+
+		await(t, updates, view, func() bool {
+			return v.State().Edit.Revision == 1 && v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 1
+		})
+		view.Frame()
+		finalBox := shapeBoundsInRect(view.Image(), area)
+		t.Logf("5-line TextBox: preview=%v final=%v", previewBox, finalBox)
+		if previewBox.Empty() || finalBox.Empty() {
+			t.Fatalf("5-line TextBox empty bounds: preview=%v final=%v", previewBox, finalBox)
+		}
+		if absDiff(previewBox.Max.Y, finalBox.Max.Y) > 4 {
+			t.Errorf("5-line TextBox preview vertical height diverged: preview=%v final=%v", previewBox, finalBox)
+		}
+	})
+
+	// 6. Newly created ToolNote shows its selection box immediately via pending overlay before worker replies.
+	t.Run("PendingOverlaySelectionFrame0", func(t *testing.T) {
+		v, ed, view, updates := newEditableTestViewer(t, 1)
+		v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+		await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+		view.Frame()
+		pageRect, _ := view.Find("Page 1")
+
+		ed.SetTool(ToolNote)
+		ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: 100, Y: 100, Window: ui.Point{X: pageRect.X + 100, Y: pageRect.Y + 100}, Button: 0})
+		if ed.selected == "" {
+			t.Fatal("ToolNote click did not select new annotation immediately")
+		}
+		if _, ok := ed.findCachedAnnot(ed.selected); ok {
+			t.Fatal("expected worker reply to still be pending on frame 0")
+		}
+		if _, ok := ed.findPendingOverlay(0, ed.selected); !ok {
+			t.Fatal("expected pending overlay to supply frame-0 selection geometry")
+		}
+		sel, ok := ed.SelectedAnnotation()
+		if !ok || sel.ID != ed.selected || !sel.Editable {
+			t.Fatalf("SelectedAnnotation on frame 0 = %+v, ok=%v", sel, ok)
+		}
+		// Render frame 0 before draining updates; must paint the selection outline pixels.
+		view.Frame()
+		vr := v.pageToViewRect(0, sel.Rect, pageRect)
+		selArea := image.Rect(int(vr.X)-8, int(vr.Y)-8, int(vr.X+vr.W)+8, int(vr.Y+vr.H)+8)
+		if box := nonWhiteBoundsInRect(view.Image(), selArea); box.Empty() || box.Dx() <= int(vr.W) {
+			t.Fatalf("expected selection outline wider than note icon on frame 0: vr=%+v box=%v", vr, box)
+		}
+		await(t, updates, view, func() bool {
+			return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1
+		})
+	})
+
+	// 7. Note icon preview matches PDFium render 1:1 and custom Rect sizes aren't shrunk to 20x20 on render.
+	for _, tc := range []struct {
+		name string
+		size float32
+	}{
+		{"Note_Default20", 20},
+		{"Note_Custom32", 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, ed, view, updates := newEditableTestViewer(t, 1)
+			v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+			await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+			view.Frame()
+			pageRect, _ := view.Find("Page 1")
+
+			spec := AnnotationSpec{
+				Kind:  AnnotationNote,
+				Rect:  PageRect{X: 100, Y: 100, W: tc.size, H: tc.size},
+				Color: RGBA{R: 220, G: 20, B: 20, A: 255},
+			}
+			vr := v.pageToViewRect(0, spec.Rect, pageRect)
+			area := image.Rect(int(vr.X)-12, int(vr.Y)-12, int(vr.X+vr.W)+12, int(vr.Y+vr.H)+12)
+			id, err := ed.AddAnnotation(t.Context(), 1, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ed.armPendingCreate(0, id, spec)
+			ed.overlayRev++
+			v.redraw()
+			view.Frame()
+			nonWhiteBounds := func(img *image.RGBA) image.Rectangle {
+				return nonWhiteBoundsInRect(img, area)
+			}
+			previewBox := nonWhiteBounds(view.Image())
+
+			await(t, updates, view, func() bool {
+				return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 &&
+					v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 1
+			})
+			view.Frame()
+			finalBox := nonWhiteBounds(view.Image())
+
+			// Verify PDFium did not shrink /Rect during rendering by reading annotations back after render.
+			noteText := "checked"
+			if err := ed.UpdateAnnotation(t.Context(), 1, id, AnnotationPatch{Contents: &noteText}); err != nil {
+				t.Fatal(err)
+			}
+			await(t, updates, view, func() bool {
+				return v.State().Edit.Revision == 2 && len(ed.annots[0]) == 1 && ed.annots[0][0].Contents == noteText
+			})
+			gotRect := ed.annots[0][0].Rect
+			t.Logf("%s: preview=%v final=%v rect=%+v", tc.name, previewBox, finalBox, gotRect)
+			if math.Abs(float64(gotRect.W-tc.size)) > 0.5 || math.Abs(float64(gotRect.H-tc.size)) > 0.5 {
+				t.Fatalf("%s Rect was altered: got %+v, want %.0fx%.0f", tc.name, gotRect, tc.size, tc.size)
+			}
+			if previewBox.Empty() || finalBox.Empty() {
+				t.Fatalf("%s empty bounds: preview=%v final=%v", tc.name, previewBox, finalBox)
+			}
+			if absDiff(previewBox.Min.X, finalBox.Min.X) > 1 || absDiff(previewBox.Min.Y, finalBox.Min.Y) > 1 ||
+				absDiff(previewBox.Max.X, finalBox.Max.X) > 1 || absDiff(previewBox.Max.Y, finalBox.Max.Y) > 1 {
+				t.Errorf("%s preview vs PDFium mismatch: preview=%v final=%v", tc.name, previewBox, finalBox)
+			}
+		})
+	}
+}
+
+func nonWhiteBoundsInRect(img *image.RGBA, area image.Rectangle) image.Rectangle {
+	area = area.Intersect(img.Bounds())
+	minX, minY := area.Max.X, area.Max.Y
+	maxX, maxY := -1, -1
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			c := img.RGBAAt(x, y)
+			if c.R < 245 || c.G < 245 || c.B < 245 {
+				minX, minY, maxX, maxY = min(minX, x), min(minY, y), max(maxX, x), max(maxY, y)
+			}
+		}
+	}
+	if maxX < minX {
+		return image.Rectangle{}
+	}
+	return image.Rect(minX, minY, maxX+1, maxY+1)
+}
+
+func TestEditUnifiedDragMoveZeroWobble(t *testing.T) {
+	redImg := image.NewNRGBA(image.Rect(0, 0, 48, 32))
+	for y := range 32 {
+		for x := range 48 {
+			redImg.SetNRGBA(x, y, color.NRGBA{R: 220, G: 20, B: 20, A: 255})
+		}
+	}
+	cases := []struct {
+		name string
+		spec AnnotationSpec
+	}{
+		{
+			name: "TextBox_MultiWord",
+			spec: AnnotationSpec{
+				Kind: AnnotationTextBox, Rect: PageRect{X: 40, Y: 50, W: 180, H: 60},
+				Color: RGBA{R: 220, G: 20, B: 20, A: 255}, FontSize: 16,
+				Contents: "Hello World Testing\nSecond Line",
+			},
+		},
+		{
+			name: "Image_Existing",
+			spec: AnnotationSpec{
+				Kind: AnnotationImage, Rect: PageRect{X: 40, Y: 50, W: 80, H: 54},
+				Image: redImg,
+			},
+		},
+		{
+			name: "Rect_Translucent",
+			spec: AnnotationSpec{
+				Kind: AnnotationRect, Rect: PageRect{X: 40, Y: 50, W: 100, H: 60},
+				Color: RGBA{R: 220, G: 20, B: 20, A: 220}, FillColor: RGBA{R: 220, G: 20, B: 20, A: 90},
+				HasFill: true, StrokeWidth: 2,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, ed, view, updates := newEditableTestViewer(t, 1)
+			v.LoadBytes(t.Context(), blankTestPDF(300, 400), OpenDocument)
+			await(t, updates, view, func() bool { return v.document == 2 && v.cache[0].frame != nil })
+			view.Frame()
+
+			if _, err := ed.AddAnnotation(t.Context(), 1, tc.spec); err != nil {
+				t.Fatal(err)
+			}
+			await(t, updates, view, func() bool {
+				return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 &&
+					v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 1
+			})
+			view.Frame()
+
+			pageRect, _ := view.Find("Page 1")
+			orig := ed.annots[0][0].Rect
+			vrOrig := v.pageToViewRect(0, orig, pageRect)
+			p0 := ui.Point{X: vrOrig.X + vrOrig.W/2, Y: vrOrig.Y + vrOrig.H/2}
+			p1 := ui.Point{X: p0.X + 45, Y: p0.Y + 90}
+
+			ed.SetTool(ToolSelect)
+			view.Press(p0, 0)
+			view.MoveTo(p1)
+			destArea := image.Rect(
+				int(vrOrig.X+45)-6, int(vrOrig.Y+90)-6,
+				int(vrOrig.X+vrOrig.W+45)+6, int(vrOrig.Y+vrOrig.H+90)+6,
+			)
+			// Frame 0 before dragBase arrives: must NOT flash a mismatched fallback copy
+			// at the destination while the original PDFium pixels are still visible at orig.
+			view.Frame()
+			if preBox := shapeBoundsInRect(view.Image(), destArea); !preBox.Empty() {
+				t.Fatalf("%s flashed fallback preview before dragBase arrived: %v", tc.name, preBox)
+			}
+
+			await(t, updates, view, func() bool {
+				base := ed.dragBaseForPage(v.document, 0)
+				return base != nil && base.sprite != nil
+			})
+			view.Frame()
+			dragBox := shapeBoundsInRect(view.Image(), destArea)
+
+			view.Release(p1)
+			view.Frame()
+			lingerBox := shapeBoundsInRect(view.Image(), destArea)
+
+			await(t, updates, view, func() bool {
+				return v.State().Edit.Revision == 2 && len(ed.pendingOverlays) == 0 &&
+					v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 2
+			})
+			view.Frame()
+			finalBox := shapeBoundsInRect(view.Image(), destArea)
+
+			t.Logf("%s: drag=%v linger=%v final=%v", tc.name, dragBox, lingerBox, finalBox)
+			if dragBox.Empty() || finalBox.Empty() {
+				t.Fatalf("%s empty bounds: drag=%v final=%v", tc.name, dragBox, finalBox)
+			}
+			if absDiff(dragBox.Min.X, finalBox.Min.X) > 1 || absDiff(dragBox.Min.Y, finalBox.Min.Y) > 1 ||
+				absDiff(dragBox.Max.X, finalBox.Max.X) > 1 || absDiff(dragBox.Max.Y, finalBox.Max.Y) > 1 {
+				t.Errorf("%s wobbled on release: drag=%v linger=%v final=%v", tc.name, dragBox, lingerBox, finalBox)
+			}
+			if dragBox != lingerBox {
+				t.Errorf("%s shifted between drag and linger: drag=%v linger=%v", tc.name, dragBox, lingerBox)
+			}
+		})
+	}
+}
+
+func TestEditHistoryCoalescingAndNoOpUpdate(t *testing.T) {
+	// 1. Direct editHistory coalescing checks.
+	h := newEditHistory(10)
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	if dropped := h.pushAt(historyOp{coalesceKey: "nudge:0:a", stashIDs: []uint64{1}}, t0); len(dropped) != 0 {
+		t.Fatalf("unexpected dropped stash on first push: %v", dropped)
+	}
+	if dropped := h.pushAt(historyOp{coalesceKey: "nudge:0:a", stashIDs: []uint64{2}}, t0.Add(100*time.Millisecond)); len(dropped) != 1 || dropped[0] != 2 {
+		t.Fatalf("expected coalesced push to drop redundant stash [2], got %v", dropped)
+	}
+	if len(h.undoStack) != 1 {
+		t.Fatalf("expected 1 coalesced undo step, got %d", len(h.undoStack))
+	}
+	// Concurrent Save before MarkSaved must break coalescing so subsequent edits
+	// within 400ms keep Dirty=true when MarkSaved(saveID) executes.
+	h.recordSave(7)
+	h.pushAt(historyOp{coalesceKey: "nudge:0:a"}, t0.Add(150*time.Millisecond))
+	h.markSaved(7)
+	if len(h.undoStack) != 2 || !h.dirty() {
+		t.Fatalf("expected concurrent save to break coalescing and keep dirty=true, len=%d dirty=%v",
+			len(h.undoStack), h.dirty())
+	}
+	// Undo/Redo must also reset lastCoalesceAt so new nudges never merge into older steps.
+	h.commitUndo()
+	h.pushAt(historyOp{coalesceKey: "nudge:0:a"}, t0.Add(200*time.Millisecond))
+	if len(h.undoStack) != 2 {
+		t.Fatalf("expected undo to break coalescing (want 2 steps, got %d)", len(h.undoStack))
+	}
+	// Push past coalesceInterval must start a new step.
+	h.pushAt(historyOp{coalesceKey: "nudge:0:a"}, t0.Add(700*time.Millisecond))
+	if len(h.undoStack) != 3 {
+		t.Fatalf("expected gap > coalesceInterval to start new step (want 3, got %d)", len(h.undoStack))
+	}
+
+	// 2. End-to-end UpdateAnnotation no-op guard and nudge origRect / pendingTargetRev checks.
+	v, ed, view, updates := newEditableTestViewer(t, 1)
+	id, err := ed.AddAnnotation(t.Context(), 1, AnnotationSpec{
+		Kind:     AnnotationRect,
+		Rect:     PageRect{X: 40, Y: 40, W: 80, H: 50},
+		Color:    RGBA{R: 220, G: 20, B: 20, A: 255},
+		Contents: "box",
+	})
+	if err != nil {
+		t.Fatalf("AddAnnotation: %v", err)
+	}
+	await(t, updates, view, func() bool { return v.State().Edit.Revision == 1 && v.State().Edit.CanUndo })
+	ed.MarkSaved(0)
+	await(t, updates, view, func() bool { return !v.State().Edit.Dirty })
+	// Updating with identical values must be a no-op (stays clean, revision unchanged).
+	if err := ed.UpdateAnnotation(t.Context(), 1, id, AnnotationPatch{Contents: new("box")}); err != nil {
+		t.Fatalf("UpdateAnnotation no-op: %v", err)
+	}
+	view.Frame()
+	if err := ed.UpdateAnnotation(t.Context(), 1, id, AnnotationPatch{Rect: new(PageRect{X: 40.004, Y: 40, W: 80, H: 50})}); err != nil {
+		t.Fatalf("UpdateAnnotation epsilon no-op: %v", err)
+	}
+	// Flush the edit worker queue with a read to observe settled state.
+	done := make(chan struct{})
+	ed.ReadAnnotations(t.Context(), 1, func([]Annotation, error) { close(done) })
+	await(t, updates, view, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	if v.State().Edit.Dirty || v.State().Edit.Revision != 1 {
+		t.Fatalf("expected no-op update to keep Dirty=false and Revision=1, got Dirty=%v Rev=%d",
+			v.State().Edit.Dirty, v.State().Edit.Revision)
+	}
+
+	// 3. Keyboard nudge captures pre-move origRect for dragBase and clears pendingOverlay cleanly.
+	ed.SelectAnnotation(id)
+	if !ed.handleNudgeKey(ui.KeyEvent{Key: ui.KeyRight, Mods: ui.Shift}) {
+		t.Fatal("handleNudgeKey did not handle Shift+Right")
+	}
+	if ed.dragBase.origRect.X != 40 {
+		t.Fatalf("dragBase.origRect.X = %.2f, want pre-move 40.00", ed.dragBase.origRect.X)
+	}
+	await(t, updates, view, func() bool {
+		return v.State().Edit.Revision == 2 && v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= 2
+	})
+	view.Frame()
+	if len(ed.pendingOverlays) != 0 {
+		t.Fatalf("pendingOverlays leaked after nudge: %+v", ed.pendingOverlays)
+	}
 }

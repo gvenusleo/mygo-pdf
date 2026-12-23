@@ -68,39 +68,54 @@ type Viewer struct {
 	scrollingUp        bool
 	scale              float64
 
-	scrollState   *ui.ScrollState
-	scrollX       float32
-	scrollY       float32
-	scrollPending bool
-	lastOffsetX   float32
-	lastOffsetY   float32
-	hasOffset     bool
-	contentW      *ui.Signal[float32]
-	contentH      *ui.Signal[float32]
-	hasDocument   *ui.Signal[bool]
-	ctx           *ui.Context
-	scrollEl      ui.Element
-	contentEl     ui.Element
-	mounted       bool
-	mountID       uint64
-	placing       bool
-	pageNodes     map[pageNodeKey]*pageNode
-	placePass     int
-	tileRev       uint64
-	currentDemand pageRasterDemand
-	cancelZoom    func()
-	navigation    pageNavigation
-	layout        pageLayout
-	width         float32
-	height        float32
-	gap           float32
-	themeGap      float32
-	zoom          float32
-	zoomGesture   zoomGesture
-	measured      bool
-	selection     textRange
-	pointer       pointerDrag
-	hasSelection  bool
+	scrollState    *ui.ScrollState
+	scrollX        float32
+	scrollY        float32
+	scrollPending  bool
+	lastOffsetX    float32
+	lastOffsetY    float32
+	hasOffset      bool
+	contentW       *ui.Signal[float32]
+	contentH       *ui.Signal[float32]
+	hasDocument    *ui.Signal[bool]
+	layoutRev      *ui.Signal[uint64]
+	lastOverlayKey overlayLayoutKey
+	ctx            *ui.Context
+	scrollEl       ui.Element
+	contentEl      ui.Element
+	overlayEl      ui.Element
+	mounted        bool
+	mountID        uint64
+	placing        bool
+	pageNodes      map[pageNodeKey]*pageNode
+	placePass      int
+	tileRev        uint64
+	currentDemand  pageRasterDemand
+	cancelZoom     func()
+	navigation     pageNavigation
+	layout         pageLayout
+	width          float32
+	height         float32
+	gap            float32
+	themeGap       float32
+	zoom           float32
+	zoomGesture    zoomGesture
+	measured       bool
+	selection      textRange
+	pointer        pointerDrag
+	hasSelection   bool
+}
+
+type overlayLayoutKey struct {
+	doc      uint64
+	editRev  uint64
+	pages    int
+	rotation int
+	scale    float64
+	width    float32
+	height   float32
+	viewW    float32
+	viewH    float32
 }
 
 type pageNodeKey struct {
@@ -177,6 +192,9 @@ func (v *Viewer) ensureViewState() {
 	}
 	if v.contentH == nil {
 		v.contentH = ui.NewSignal[float32](v.layout.Height).OwnedWrite()
+	}
+	if v.layoutRev == nil {
+		v.layoutRev = ui.NewSignal[uint64](0).OwnedWrite()
 	}
 	if v.hasDocument == nil {
 		v.hasDocument = ui.NewSignal(len(v.pages) > 0).OwnedWrite()

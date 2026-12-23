@@ -8,6 +8,8 @@ import (
 	"image"
 	"math"
 	"strings"
+	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/gvenusleo/mygo-pdf/internal/render"
@@ -429,55 +431,141 @@ func (e *Engine) updateAnnotationLocked(doc *Document, pageIndex int, spec Annot
 	return e.populateAnnot(doc, annot, tr, spec, subtype, fontData, prepImg, true)
 }
 
-// RenderWithoutAnnotation renders a page with one annotation temporarily marked
-// Hidden while holding the native lock continuously (non-progressive) so no
-// concurrent caller can observe the temporary flag or freed handle.
-func (e *Engine) RenderWithoutAnnotation(ctx context.Context, doc *Document, key render.Key, annotID string) (pixels *image.RGBA, err error) {
+// AnnotDragLayers holds the local under-patch (page region without the target
+// annotation) and optional transparent sprite (only that annotation) rendered
+// by PDFium on the exact pixel grid of key.
+type AnnotDragLayers struct {
+	Under  *image.RGBA
+	Sprite *image.NRGBA
+}
+
+// RenderWithoutAnnotation renders a page (or sub-region via key.Tile) with one
+// annotation temporarily marked Hidden while holding the native lock continuously.
+func (e *Engine) RenderWithoutAnnotation(ctx context.Context, doc *Document, key render.Key, annotID string) (*image.RGBA, error) {
+	layers, err := e.RenderAnnotDragLayers(ctx, doc, key, annotID, false)
+	if err != nil {
+		return nil, err
+	}
+	return layers.Under, nil
+}
+
+// RenderAnnotDragLayers renders key.Region() without annotID (Under) and, when
+// wantSprite is true, renders only annotID onto a transparent bitmap (Sprite)
+// under one continuous native lock so interactive moves match PDFium pixel-for-pixel.
+func (e *Engine) RenderAnnotDragLayers(ctx context.Context, doc *Document, key render.Key, annotID string, wantSprite bool) (layers AnnotDragLayers, err error) {
 	if doc == nil {
-		return nil, ErrInvalidPDF
+		return AnnotDragLayers{}, ErrInvalidPDF
+	}
+	if key.Region().Empty() {
+		return AnnotDragLayers{}, nil
 	}
 	if !acquireRenderSlot(ctx, false) {
-		return nil, ctx.Err()
+		return AnnotDragLayers{}, ctx.Err()
 	}
 	defer releaseRenderSlot(false)
 	mu.Lock()
 	defer mu.Unlock()
 	if doc.handle == 0 {
-		return nil, ErrInvalidPDF
+		return AnnotDragLayers{}, ErrInvalidPDF
 	}
 	if key.Page < 0 || key.Page >= len(doc.Pages) {
-		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, key.Page+1)
+		return AnnotDragLayers{}, fmt.Errorf("%w: %d", ErrInvalidPage, key.Page+1)
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, err
+		return AnnotDragLayers{}, err
 	}
 	doc.startRead(ctx)
 	defer func() {
 		if readErr := doc.finishRead(); readErr != nil {
-			pixels, err = nil, readErr
+			layers, err = AnnotDragLayers{}, readErr
 		}
 	}()
 	page, releasePage := e.acquirePage(doc, key.Page)
 	if page == 0 {
-		return nil, fmt.Errorf("cannot read PDF page %d", key.Page+1)
+		return AnnotDragLayers{}, fmt.Errorf("cannot read PDF page %d", key.Page+1)
 	}
 	defer func() {
 		releasePage(err == nil && ctx.Err() == nil && (doc.source == nil || doc.source.err == nil))
 	}()
+	var targetAnnot uintptr
+	targetIdx := -1
 	if annotID != "" && e.annotSetFlags != nil && e.getAnnotCount != nil && e.getAnnot != nil && e.closeAnnot != nil {
-		if annot, idx := e.findAnnotByID(page, key.Page, annotID); idx >= 0 {
-			oldFlags := annotFlagPrint
-			if e.annotGetFlags != nil {
-				oldFlags = e.annotGetFlags(annot)
+		targetAnnot, targetIdx = e.findAnnotByID(page, key.Page, annotID)
+	}
+	if wantSprite && targetIdx >= 0 {
+		// Render sprite before hiding targetAnnot on doc so imported flags stay visible.
+		layers.Sprite = e.renderAnnotSpriteLocked(doc, key, annotID, targetIdx)
+	}
+	if targetAnnot != 0 {
+		oldFlags := annotFlagPrint
+		if e.annotGetFlags != nil {
+			oldFlags = e.annotGetFlags(targetAnnot)
+		}
+		e.annotSetFlags(targetAnnot, oldFlags|annotFlagHidden)
+		defer func() {
+			e.annotSetFlags(targetAnnot, oldFlags)
+			e.closeAnnot(targetAnnot)
+		}()
+	}
+	layers.Under, err = e.drawPage(ctx, doc, page, key, false, false)
+	if err != nil {
+		return AnnotDragLayers{}, err
+	}
+	return layers, nil
+}
+
+func (e *Engine) renderAnnotSpriteLocked(doc *Document, key render.Key, annotID string, targetIdx int) *image.NRGBA {
+	if e.createDocument == nil || e.importPagesByIndex == nil || e.pageObjectCount == nil ||
+		e.pageObject == nil || e.pageRemoveObj == nil || e.objDestroy == nil ||
+		e.getAnnotCount == nil || e.getAnnot == nil || e.annotSetFlags == nil || e.closeAnnot == nil {
+		return nil
+	}
+	scratch := e.createDocument()
+	if scratch == 0 {
+		return nil
+	}
+	defer e.closeDocument(scratch)
+	idx := int32(key.Page)
+	if e.importPagesByIndex(scratch, doc.handle, &idx, 1, 0) == 0 {
+		return nil
+	}
+	sp := e.loadPage(scratch, 0)
+	if sp == 0 {
+		return nil
+	}
+	defer e.closePage(sp)
+	for i := int(e.pageObjectCount(sp)) - 1; i >= 0; i-- {
+		if obj := e.pageObject(sp, int32(i)); obj != 0 {
+			if e.pageRemoveObj(sp, obj) != 0 && e.objDestroy != nil {
+				e.objDestroy(obj)
 			}
-			e.annotSetFlags(annot, oldFlags|annotFlagHidden)
-			defer func() {
-				e.annotSetFlags(annot, oldFlags)
-				e.closeAnnot(annot)
-			}()
 		}
 	}
-	return e.drawPage(ctx, doc, page, key, false, false)
+	count := int(e.getAnnotCount(sp))
+	kept := false
+	for i := range count {
+		a := e.getAnnot(sp, int32(i))
+		if a == 0 {
+			continue
+		}
+		nm := e.annotString(a, "NM")
+		keep := !kept && ((nm != "" && nm == annotID) || (nm == "" && i == targetIdx))
+		if keep {
+			kept = true
+		} else {
+			flags := annotFlagPrint
+			if e.annotGetFlags != nil {
+				flags = e.annotGetFlags(a)
+			}
+			e.annotSetFlags(a, flags|annotFlagHidden)
+		}
+		e.closeAnnot(a)
+	}
+	sprite, err := e.renderTransparentPage(sp, key)
+	if err != nil {
+		return nil
+	}
+	return sprite
 }
 
 // DeleteAnnotation removes the annotation identified by id on pageIndex.
@@ -574,8 +662,10 @@ func (e *Engine) populateAnnot(doc *Document, annot uintptr, tr PageTransform, s
 	if e.annotSetRect(annot, &pdfR) == 0 {
 		return fmt.Errorf("PDFium failed to set annotation rect")
 	}
+	// Record ISO 32000-1 modification timestamp so other PDF readers see updated /M dates.
+	e.setAnnotString(annot, "M", formatPDFDate(time.Now()))
 	if e.isPreservedAppearanceAnnot(annot, subtype, spec, updating) {
-		if spec.Contents != "" {
+		if spec.Contents != "" || e.annotString(annot, "Contents") != "" {
 			e.setAnnotString(annot, "Contents", spec.Contents)
 		}
 		return nil
@@ -606,6 +696,12 @@ func (e *Engine) populateAnnot(doc *Document, annot uintptr, tr PageTransform, s
 
 func (e *Engine) populateAnnotGeometry(doc *Document, annot uintptr, tr PageTransform, spec Annotation, subtype AnnotationSubtype, pdfR pdfRect, fontData []byte, prepImg preparedImage) error {
 	switch subtype {
+	case AnnotText:
+		if e.annotSetAP != nil {
+			ap := buildTextNoteAP(tr, spec)
+			u16 := encodeUTF16(ap)
+			e.annotSetAP(annot, annotAPNormal, &u16[0])
+		}
 	case AnnotHighlight, AnnotUnderline, AnnotStrikeout:
 		if e.annotAppendQuad == nil {
 			return nil
@@ -831,6 +927,8 @@ func (e *Engine) applyFreeTextAppearance(doc *Document, annot uintptr, tr PageTr
 	r := float32(spec.Color.R) / 255
 	g := float32(spec.Color.G) / 255
 	b := float32(spec.Color.B) / 255
+	// Note: /DA references /Helv because PDFium does not expose /DR/Font mutation for
+	// custom embedded .ttf fonts; the actual font family is stored in mygo_font.
 	e.setAnnotString(annot, "DA", fmt.Sprintf("%.3f %.3f %.3f rg /Helv %.2f Tf", r, g, b, size))
 	if spec.FontFamily != "" {
 		e.setAnnotString(annot, "mygo_font", spec.FontFamily)
@@ -959,11 +1057,19 @@ func (e *Engine) wrapTextLines(doc *Document, font uintptr, size float32, text s
 	return out
 }
 
+func formatPDFDate(t time.Time) string {
+	return t.UTC().Format("D:20060102150405Z00'00'")
+}
+
 func wrapParagraph(para string, maxW float32, measure func(string) float32) []string {
 	runes := []rune(para)
 	var lines []string
 	start := 0
 	for start < len(runes) {
+		if start > 0 && measure(string(runes[start:])) <= maxW {
+			lines = append(lines, string(runes[start:]))
+			break
+		}
 		lo, hi := start+1, len(runes)
 		best := lo
 		for lo <= hi {
@@ -976,12 +1082,14 @@ func wrapParagraph(para string, maxW float32, measure func(string) float32) []st
 			}
 		}
 		if best < len(runes) {
-			if cut := lastSpaceBreak(runes[start:best]); cut > 0 {
+			if isBoundaryAt(runes, best) {
+				lines = append(lines, strings.TrimRight(string(runes[start:best]), " \t"))
+				start = skipLeadingSpaces(runes, best)
+				continue
+			}
+			if cut := lastBreakIndex(runes[start:best]); cut > 0 {
 				lines = append(lines, strings.TrimRight(string(runes[start:start+cut]), " \t"))
-				start += cut
-				for start < len(runes) && (runes[start] == ' ' || runes[start] == '\t') {
-					start++
-				}
+				start = skipLeadingSpaces(runes, start+cut)
 				continue
 			}
 		}
@@ -991,13 +1099,34 @@ func wrapParagraph(para string, maxW float32, measure func(string) float32) []st
 	return lines
 }
 
-func lastSpaceBreak(runes []rune) int {
+func isBoundaryAt(runes []rune, idx int) bool {
+	if idx <= 0 || idx >= len(runes) {
+		return true
+	}
+	return runes[idx] == ' ' || runes[idx] == '\t' || isCJKBreakRune(runes[idx]) || isCJKBreakRune(runes[idx-1])
+}
+
+func skipLeadingSpaces(runes []rune, idx int) int {
+	for idx < len(runes) && (runes[idx] == ' ' || runes[idx] == '\t') {
+		idx++
+	}
+	return idx
+}
+
+// lastBreakIndex returns the rightmost preferred wrap index within runes,
+// accepting whitespace or CJK ideograph boundaries so Latin words stay intact
+// without wrapping prematurely before trailing CJK text.
+func lastBreakIndex(runes []rune) int {
 	for i := len(runes) - 1; i > 0; i-- {
-		if runes[i] == ' ' || runes[i] == '\t' {
+		if runes[i] == ' ' || runes[i] == '\t' || isCJKBreakRune(runes[i]) || isCJKBreakRune(runes[i-1]) {
 			return i
 		}
 	}
 	return 0
+}
+
+func isCJKBreakRune(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r)
 }
 
 func (e *Engine) transformForPageRotation(obj uintptr, rotation int, px, py float64) {
@@ -1175,7 +1304,50 @@ func boundingRectFromSpec(spec Annotation) PageRect {
 		y0, y1 := min(spec.LineStart.Y, spec.LineEnd.Y), max(spec.LineStart.Y, spec.LineEnd.Y)
 		return PageRect{X: x0 - pad, Y: y0 - pad, W: max(1, x1-x0) + 2*pad, H: max(1, y1-y0) + 2*pad}
 	}
-	return PageRect{X: 0, Y: 0, W: 24, H: 24}
+	return PageRect{X: 0, Y: 0, W: 20, H: 20}
+}
+
+// buildTextNoteAP writes a normal appearance stream for /Subtype /Text sticky
+// notes that fills spec.Rect proportionally. Writing /AP explicitly prevents
+// PDFium's fallback generator from shrinking /Rect to 20x20 on first render.
+func buildTextNoteAP(tr PageTransform, spec Annotation) string {
+	c := spec.Color
+	if c.A == 0 {
+		c = RGBA{R: 255, G: 204, B: 0, A: 255}
+	}
+	lw := max(float32(0.5), min(spec.Rect.W, spec.Rect.H)/20)
+	pt := func(u, t float32) (float32, float32) {
+		return tr.PageToPDF(PagePoint{
+			X: spec.Rect.X + u*spec.Rect.W,
+			Y: spec.Rect.Y + t*spec.Rect.H,
+		})
+	}
+	var b strings.Builder
+	b.WriteString("q\n")
+	fmt.Fprintf(&b, "%.3f %.3f %.3f rg\n", float32(c.R)/255, float32(c.G)/255, float32(c.B)/255)
+	b.WriteString("0 0 0 RG\n")
+	fmt.Fprintf(&b, "%.3f w\n", lw)
+	x0, y0 := pt(0.025, 0.775)
+	fmt.Fprintf(&b, "%.3f %.3f m\n", x0, y0)
+	for _, v := range [][2]float32{
+		{0.025, 0.025},
+		{0.975, 0.025},
+		{0.975, 0.775},
+		{0.425, 0.775},
+		{0.325, 0.975},
+		{0.225, 0.775},
+	} {
+		px, py := pt(v[0], v[1])
+		fmt.Fprintf(&b, "%.3f %.3f l\n", px, py)
+	}
+	b.WriteString("h B\n")
+	for _, ty := range [3]float32{0.2125, 0.40, 0.5875} {
+		lx0, ly0 := pt(0.125, ty)
+		lx1, ly1 := pt(0.875, ty)
+		fmt.Fprintf(&b, "%.3f %.3f m %.3f %.3f l\n", lx0, ly0, lx1, ly1)
+	}
+	b.WriteString("S\nQ\n")
+	return b.String()
 }
 
 func buildSquareAP(r pdfRect, spec Annotation) string {

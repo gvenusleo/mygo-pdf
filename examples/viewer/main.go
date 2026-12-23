@@ -54,6 +54,10 @@ type demo struct {
 	annotColorIdx  *ui.Signal[int]
 	annotText      *ui.Signal[string]
 	selectedAnnot  *ui.Signal[pdf.Annotation]
+	textFontSize   *ui.Signal[float32]
+	overlayEdit    *ui.Signal[hostOverlayEdit]
+	overlayText    *ui.Signal[string]
+	overlayField   *ui.TextAreaElement
 	saving         bool
 }
 
@@ -79,6 +83,9 @@ func newDemo() *demo {
 		annotColorIdx:  ui.NewSignal(0),
 		annotText:      ui.NewSignal(""),
 		selectedAnnot:  ui.NewSignalFunc(pdf.Annotation{}, nil),
+		textFontSize:   ui.NewSignal[float32](12),
+		overlayEdit:    ui.NewSignal(hostOverlayEdit{}),
+		overlayText:    ui.NewSignal(""),
 	}
 }
 
@@ -102,9 +109,12 @@ func (d *demo) start() {
 		Content: ui.View(d.view),
 	})
 	viewer, err := pdf.NewViewer(d.window, pdf.Options{
-		Editable:     true,
-		FontResolver: systemFontResolver(),
-		OnLink:       func(url string) { _ = mygo.Shell.OpenExternal(url) },
+		Editable:         true,
+		FontResolver:     systemFontResolver(),
+		OnLink:           func(url string) { _ = mygo.Shell.OpenExternal(url) },
+		OnEditAnnotation: d.beginOverlayEdit,
+		Overlay:          d.viewOverlay,
+		ContextMenu:      d.contextMenu,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -148,6 +158,7 @@ func (d *demo) setPreview(on bool) {
 		return
 	}
 	if on {
+		d.cancelOverlayEdit()
 		if ed := d.viewer.Editor(); ed != nil {
 			ed.SetTool(pdf.ToolSelect)
 		}

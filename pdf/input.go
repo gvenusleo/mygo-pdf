@@ -140,16 +140,15 @@ func (v *Viewer) scheduleZoomSettle() {
 }
 
 func (v *Viewer) onKey(ev ui.KeyEvent) bool {
+	if v.overlayEl.Valid() && v.overlayEl.FocusWithin() {
+		// Never hijack keys while focus belongs to a host element inside Options.Overlay.
+		return false
+	}
 	if v.editor != nil && v.editor.onKey(ev) {
 		return true
 	}
-	editingText := v.editor != nil && v.editor.EditingText()
-	inlineActive := v.editor != nil && v.editor.inlineEdit.active
 	formTextActive := v.editor != nil && v.editor.formTextFocused
 	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&^(ui.Cmd|ui.Ctrl) == 0 {
-		if inlineActive {
-			return false
-		}
 		if formTextActive {
 			switch ev.Key {
 			case ui.KeyA:
@@ -179,9 +178,8 @@ func (v *Viewer) onKey(ev ui.KeyEvent) bool {
 			return false
 		}
 	}
-	if inlineActive || (editingText && ev.Mods&(ui.Cmd|ui.Ctrl) == 0) {
-		// Never swallow typing keys or trigger zoom while editing inside an inline
-		// TextArea or an interactive AcroForm text field.
+	if formTextActive && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
+		// Never swallow typing keys or trigger zoom while editing an AcroForm text field.
 		return false
 	}
 	if ev.Mods&^(ui.Cmd|ui.Ctrl|ui.Shift) != 0 {

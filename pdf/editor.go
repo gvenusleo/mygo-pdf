@@ -2,7 +2,6 @@ package pdf
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -60,9 +59,7 @@ type Editor struct {
 	dragBase         dragBaseFrame
 	cropBox          pendingCropBox
 	pendingImage     *pendingImageSpec
-	inlineEdit       inlineTextEdit
-	hoverNote        AnnotationID
-	hoverNotePage    int
+	hiddenAnnot      AnnotationID
 	copiedAnnot      *Annotation
 
 	// Owned exclusively by the worker goroutine; never touched on the UI thread.
@@ -84,7 +81,6 @@ func newEditor(v *Viewer) *Editor {
 		formReq:          make(map[int]uint64),
 		pendingTargetRev: make(map[int]uint64),
 		formFocusedPage:  -1,
-		hoverNotePage:    -1,
 		workerHistory:    newEditHistory(maxUndoHistory),
 		formStashPage:    -1,
 	}
@@ -99,6 +95,7 @@ func (e *Editor) resetForDocument(doc uint64, canModify, canAssemble, canAnnotat
 	e.canFillForms = canFillForms
 	e.selected = ""
 	e.selectedPage = -1
+	e.hiddenAnnot = ""
 	e.err = nil
 	e.histSnap = historySnapshot{}
 	e.copiedAnnot = nil
@@ -133,15 +130,13 @@ func (e *Editor) resetFormFocusUI() {
 }
 
 func (e *Editor) clearTransientState(keepOverlay bool) {
-	e.detachInlineTextEl()
-	e.inlineEdit = inlineTextEdit{}
 	e.drag = editDragState{}
 	e.cropBox = pendingCropBox{}
-	e.hoverNote = ""
-	e.hoverNotePage = -1
 	if !keepOverlay {
 		e.pendingOverlays = nil
-		e.dragBase = dragBaseFrame{}
+		if e.hiddenAnnot == "" {
+			e.dragBase = dragBaseFrame{}
+		}
 	}
 }
 
@@ -186,27 +181,107 @@ func (e *Editor) state() EditState {
 }
 
 // SelectedAnnotation returns a copy of the currently selected annotation from
-// the viewer's UI-thread cache, or false when nothing is selected.
+// the viewer's UI-thread cache (including newly created pending annotations),
+// or false when nothing is selected.
 func (e *Editor) SelectedAnnotation() (Annotation, bool) {
 	if e == nil || e.v.closed || e.selected == "" {
 		return Annotation{}, false
 	}
 	a, ok := e.findCachedAnnot(e.selected)
 	if !ok {
-		return Annotation{}, false
+		if e.selectedPage >= 0 {
+			if ov, found := e.findPendingOverlay(e.selectedPage, e.selected); found {
+				a, ok = ov.annot, true
+			}
+		}
+		if !ok {
+			return Annotation{}, false
+		}
 	}
 	a.Quads = slices.Clone(a.Quads)
 	a.Strokes = cloneStrokes(a.Strokes)
 	return a, true
 }
 
-// EditingText reports whether an on-page inline text/note editor or an
-// interactive AcroForm text field currently owns text input.
+// SetHiddenAnnotation temporarily hides one annotation from the underlying page
+// raster while the host edits it in place (for example, with a transparent
+// overlay input). Pass an empty ID to restore normal rendering.
+func (e *Editor) SetHiddenAnnotation(id AnnotationID) {
+	if e == nil || e.v.closed || e.hiddenAnnot == id {
+		return
+	}
+	prev := e.hiddenAnnot
+	prevPage := e.findAnnotPage(prev)
+	if prevPage < 0 && e.dragBase.annotID == prev && e.dragBase.reqID != 0 {
+		prevPage = e.dragBase.page
+	}
+	e.hiddenAnnot = id
+	if id == "" {
+		if !e.dragBaseNeeded(e.dragBase.page, e.dragBase.annotID) {
+			e.dragBase = dragBaseFrame{}
+		}
+		e.overlayRev++
+		if prevPage >= 0 {
+			e.v.repaintPageOverlay(prevPage)
+		} else {
+			e.v.redraw()
+		}
+		return
+	}
+	if !e.dragBaseNeeded(e.dragBase.page, e.dragBase.annotID) {
+		e.dragBase = dragBaseFrame{}
+	}
+	newPage := e.findAnnotPage(id)
+	if newPage >= 0 {
+		e.requestDragBase(newPage, id, false)
+	}
+	e.overlayRev++
+	if prevPage >= 0 && prevPage != newPage {
+		e.v.repaintPageOverlay(prevPage)
+	}
+	if newPage >= 0 {
+		e.v.repaintPageOverlay(newPage)
+	} else if prevPage < 0 {
+		e.v.redraw()
+	}
+}
+
+func (e *Editor) findAnnotPage(id AnnotationID) int {
+	if id == "" {
+		return -1
+	}
+	if p := e.findCachedAnnotPage(id); p >= 0 {
+		return p
+	}
+	for _, ov := range e.pendingOverlays {
+		if ov.annotID == id {
+			return ov.page
+		}
+	}
+	return -1
+}
+
+func (e *Editor) refreshHiddenDragBase() {
+	if e.hiddenAnnot == "" {
+		return
+	}
+	if page := e.findAnnotPage(e.hiddenAnnot); page >= 0 {
+		e.requestDragBase(page, e.hiddenAnnot, false)
+	} else {
+		e.hiddenAnnot = ""
+		if !e.dragBaseNeeded(e.dragBase.page, e.dragBase.annotID) {
+			e.dragBase = dragBaseFrame{}
+		}
+	}
+}
+
+// EditingText reports whether an interactive AcroForm text field currently owns
+// keyboard input.
 func (e *Editor) EditingText() bool {
 	if e == nil || e.v.closed {
 		return false
 	}
-	return e.inlineEdit.active || e.formTextFocused
+	return e.formTextFocused
 }
 
 func (e *Editor) checkReady() error {
@@ -284,11 +359,6 @@ func (e *Editor) SetTool(tool Tool) {
 	if e == nil || e.v.closed || tool > ToolCrop {
 		return
 	}
-	committedOverlay := false
-	if e.inlineEdit.active {
-		e.commitInlineText()
-		committedOverlay = len(e.pendingOverlays) > 0
-	}
 	if tool != ToolSelect {
 		e.blurFormFocus()
 		e.setSelected("", -1)
@@ -301,7 +371,7 @@ func (e *Editor) SetTool(tool Tool) {
 		return
 	}
 	e.tool = tool
-	e.clearTransientState(committedOverlay)
+	e.clearTransientState(false)
 	if tool == ToolCrop && len(e.v.pages) > 0 {
 		p := e.v.currentPage()
 		if p >= 0 && p < len(e.v.pages) {
@@ -405,8 +475,6 @@ func (e *Editor) effectiveColor(tool Tool) RGBA {
 		return RGBA{R: 220, G: 38, B: 38, A: 255}
 	case ToolRect, ToolCircle:
 		return RGBA{R: 37, G: 99, B: 235, A: 255}
-	case ToolTextBox:
-		return RGBA{R: 20, G: 20, B: 20, A: 255}
 	default:
 		return RGBA{R: 37, G: 99, B: 235, A: 255}
 	}
@@ -481,7 +549,6 @@ func (e *Editor) Undo(ctx context.Context) error {
 		cleanup()
 		return linked.Err()
 	}
-	e.commitInlineText()
 	docID, docCtx := e.v.document, e.v.docContext
 	onceCleanup := sync.OnceFunc(cleanup)
 	e.v.worker.submitEdit(&editJob{
@@ -520,7 +587,6 @@ func (e *Editor) Redo(ctx context.Context) error {
 		cleanup()
 		return linked.Err()
 	}
-	e.commitInlineText()
 	docID, docCtx := e.v.document, e.v.docContext
 	onceCleanup := sync.OnceFunc(cleanup)
 	e.v.worker.submitEdit(&editJob{
@@ -576,7 +642,6 @@ func (e *Editor) submitSaveOp(ctx context.Context, fn func(context.Context, *eng
 		cleanup()
 		return 0
 	}
-	e.commitInlineText()
 	e.resetFormFocusUI()
 	e.nextReq++
 	reqID, docID := e.nextReq, e.v.document
@@ -629,7 +694,6 @@ func (e *Editor) submitSaveOp(ctx context.Context, fn func(context.Context, *eng
 }
 
 func (e *Editor) submitMutation(ctx context.Context, docID uint64, fn func(context.Context, *engine, *document) (editOutcome, historyOp, error)) {
-	e.commitInlineText()
 	_, linked, cleanup := e.linkContext(ctx)
 	docCtx := e.v.docContext
 	onceCleanup := sync.OnceFunc(cleanup)
@@ -666,7 +730,10 @@ func (e *Editor) publishResult(docCtx context.Context, docID uint64, outcome edi
 		if err != nil {
 			// Clear optimistic overlays and re-index dirty pages so failed optimistic moves revert.
 			e.pendingOverlays = nil
-			e.dragBase = dragBaseFrame{}
+			clear(e.pendingTargetRev)
+			if !e.dragBaseNeeded(e.dragBase.page, e.dragBase.annotID) {
+				e.dragBase = dragBaseFrame{}
+			}
 			if e.selectedPage >= 0 {
 				delete(e.annotReq, e.selectedPage)
 			}
@@ -674,6 +741,17 @@ func (e *Editor) publishResult(docCtx context.Context, docID uint64, outcome edi
 			return true
 		}
 		if outcome.noOp {
+			if outcome.noOpAnnot != "" {
+				e.removePendingOverlay(outcome.noOpPage, outcome.noOpAnnot)
+				for page, list := range outcome.annots {
+					e.storeAnnotCache(page, list)
+				}
+				if !e.dragBaseNeeded(e.dragBase.page, e.dragBase.annotID) {
+					e.dragBase = dragBaseFrame{}
+				}
+				e.overlayRev++
+				e.v.repaintPageOverlay(outcome.noOpPage)
+			}
 			e.v.notify()
 			return true
 		}
@@ -686,6 +764,7 @@ func (e *Editor) publishResult(docCtx context.Context, docID uint64, outcome edi
 func (e *Editor) applyOutcome(outcome editOutcome) {
 	e.resetFormFocusUI()
 	if outcome.pages != nil {
+		e.hiddenAnnot = ""
 		e.clearTransientState(false)
 		clear(e.annots)
 		clear(e.annotReq)
@@ -705,6 +784,7 @@ func (e *Editor) applyOutcome(outcome editOutcome) {
 	}
 	if outcome.clearOverlay {
 		e.pendingOverlays = nil
+		clear(e.pendingTargetRev)
 		e.dragBase = dragBaseFrame{}
 		if e.drag.active {
 			e.drag = editDragState{}
@@ -722,6 +802,17 @@ func (e *Editor) applyOutcome(outcome editOutcome) {
 			if _, hadForm := e.formReq[page]; hadForm {
 				e.formReq[page] = rev
 			}
+		}
+	}
+	if e.hiddenAnnot != "" {
+		hp := e.findAnnotPage(e.hiddenAnnot)
+		if hp < 0 {
+			e.hiddenAnnot = ""
+			if !e.dragBaseNeeded(e.dragBase.page, e.dragBase.annotID) {
+				e.dragBase = dragBaseFrame{}
+			}
+		} else if outcome.clearOverlay || slices.Contains(outcome.dirtyPages, hp) {
+			e.requestDragBase(hp, e.hiddenAnnot, false)
 		}
 	}
 	for page, fields := range outcome.formFields {
@@ -954,36 +1045,6 @@ func (v *Viewer) readAnnotIndex(e *engine, doc *document, key geometryKey, ctx c
 		w.annotIndex = slices.DeleteFunc(w.annotIndex, func(wanted geometryKey) bool { return wanted == key })
 	}
 	w.mu.Unlock()
-}
-
-func (e *Editor) appendContextMenu(m *ui.Menu, valid func() bool) {
-	labels := e.v.options.Labels
-	if e.v.hasSelection && e.canAnnotate {
-		m.Separator()
-		m.Item(cmp.Or(labels.Highlight, "Highlight")).OnClick(func() {
-			if valid() {
-				_, _ = e.HighlightSelection(e.v.docContext, MarkupHighlight, RGBA{})
-			}
-		})
-		m.Item(cmp.Or(labels.Underline, "Underline")).OnClick(func() {
-			if valid() {
-				_, _ = e.HighlightSelection(e.v.docContext, MarkupUnderline, RGBA{})
-			}
-		})
-		m.Item(cmp.Or(labels.Strikeout, "Strikeout")).OnClick(func() {
-			if valid() {
-				_, _ = e.HighlightSelection(e.v.docContext, MarkupStrikeout, RGBA{})
-			}
-		})
-	}
-	if e.selected != "" && e.canAnnotate {
-		m.Separator()
-		m.Item(cmp.Or(labels.DeleteAnnotation, "Delete annotation")).OnClick(func() {
-			if valid() {
-				_ = e.DeleteSelected(e.v.docContext)
-			}
-		})
-	}
 }
 
 func (e *Editor) findCachedAnnotPage(id AnnotationID) int {

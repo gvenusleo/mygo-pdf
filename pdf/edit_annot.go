@@ -138,6 +138,10 @@ func (e *Editor) AddAnnotation(ctx context.Context, page int, spec AnnotationSpe
 
 // UpdateAnnotation modifies an existing annotation on a 1-based page.
 func (e *Editor) UpdateAnnotation(ctx context.Context, page int, id AnnotationID, patch AnnotationPatch) error {
+	return e.updateAnnotationWithKey(ctx, page, id, patch, "")
+}
+
+func (e *Editor) updateAnnotationWithKey(ctx context.Context, page int, id AnnotationID, patch AnnotationPatch, coalesceKey string) error {
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
@@ -152,12 +156,12 @@ func (e *Editor) UpdateAnnotation(ctx context.Context, page int, id AnnotationID
 	patchCopy := clonePatch(patch)
 	docID, resolver := e.v.document, e.v.options.FontResolver
 	e.submitMutation(ctx, docID, func(ctx context.Context, eng *engine, doc *document) (editOutcome, historyOp, error) {
-		return runUpdateAnnotation(ctx, eng, doc, idx, id, patchCopy, resolver)
+		return runUpdateAnnotation(ctx, eng, doc, idx, id, patchCopy, resolver, coalesceKey)
 	})
 	return nil
 }
 
-func runUpdateAnnotation(ctx context.Context, eng *engine, doc *document, idx int, id AnnotationID, patch AnnotationPatch, resolver pdfium.FontResolver) (editOutcome, historyOp, error) {
+func runUpdateAnnotation(ctx context.Context, eng *engine, doc *document, idx int, id AnnotationID, patch AnnotationPatch, resolver pdfium.FontResolver, coalesceKey string) (editOutcome, historyOp, error) {
 	beforeList, err := eng.ListAnnotations(ctx, doc, idx)
 	if err != nil {
 		return editOutcome{}, historyOp{}, err
@@ -168,9 +172,17 @@ func runUpdateAnnotation(ctx context.Context, eng *engine, doc *document, idx in
 	}
 	prev := beforeList[pos]
 	next := applyAnnotPatch(prev, patch)
+	if annotationsEqual(prev, next) {
+		return editOutcome{
+			noOp:      true,
+			noOpPage:  idx,
+			noOpAnnot: id,
+			annots:    map[int][]Annotation{idx: convertAnnotations(beforeList)},
+		}, historyOp{}, nil
+	}
 	var stashIDs []uint64
 	keepStash := false
-	if !isManagedAnnotID(prev.ID) {
+	if needsUpdateStash(prev) {
 		if stashIDs, err = eng.StashPages(ctx, doc, []int{idx}); err != nil {
 			return editOutcome{}, historyOp{}, err
 		}
@@ -189,7 +201,8 @@ func runUpdateAnnotation(ctx context.Context, eng *engine, doc *document, idx in
 	}
 	keepStash = true
 	op := historyOp{
-		stashIDs: stashIDs,
+		coalesceKey: coalesceKey,
+		stashIDs:    stashIDs,
 		undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
 			if len(stashIDs) > 0 {
 				if _, err := eng.RestoreStashedPages(ctx, doc, []int{idx}, stashIDs, true); err != nil {
@@ -210,6 +223,22 @@ func runUpdateAnnotation(ctx context.Context, eng *engine, doc *document, idx in
 		},
 	}
 	return annotOutcome(idx, afterList, nil), op, nil
+}
+
+// needsUpdateStash reports whether updating prev requires backing up its whole
+// page for lossless undo. Third-party native Line and non-image Stamp annotations
+// keep their /AP streams intact across updates, so restoring prev directly is lossless.
+func needsUpdateStash(prev pdfium.Annotation) bool {
+	if isManagedAnnotID(prev.ID) {
+		return false
+	}
+	if prev.Subtype == pdfium.AnnotLine {
+		return false
+	}
+	if prev.Subtype == pdfium.AnnotStamp && !prev.IsImage {
+		return false
+	}
+	return true
 }
 
 // DeleteAnnotation removes an annotation from a 1-based page with lossless undo support.
@@ -324,6 +353,7 @@ func (e *Editor) DuplicateSelected(ctx context.Context) (AnnotationID, error) {
 	}
 	e.armPendingCreate(page, id, spec)
 	e.setSelected(id, page)
+	e.overlayRev++
 	e.v.redraw()
 	return id, nil
 }
@@ -534,6 +564,7 @@ func convertAnnotations(raw []pdfium.Annotation) []Annotation {
 }
 
 func applyAnnotPatch(base pdfium.Annotation, patch AnnotationPatch) pdfium.Annotation {
+	geomChanged := false
 	if patch.Rect != nil {
 		base.Rect = toPDFiumRect(*patch.Rect)
 	}
@@ -547,7 +578,11 @@ func applyAnnotPatch(base pdfium.Annotation, patch AnnotationPatch) pdfium.Annot
 		base.HasInterior = *patch.HasFill
 	}
 	if patch.StrokeWidth != nil {
-		base.StrokeWidth = *patch.StrokeWidth
+		w := *patch.StrokeWidth
+		if !nearlyEqual(base.StrokeWidth, w) {
+			geomChanged = true
+		}
+		base.StrokeWidth = w
 	}
 	if patch.FontSize != nil {
 		base.FontSize = *patch.FontSize
@@ -559,17 +594,84 @@ func applyAnnotPatch(base pdfium.Annotation, patch AnnotationPatch) pdfium.Annot
 		base.Contents = *patch.Contents
 	}
 	if patch.Strokes != nil {
-		base.Strokes = toPDFiumStrokes(*patch.Strokes)
+		nextStrokes := toPDFiumStrokes(*patch.Strokes)
+		if !strokesEqual(base.Strokes, nextStrokes) {
+			geomChanged = true
+		}
+		base.Strokes = nextStrokes
 	}
 	if patch.LineStart != nil {
-		base.LineStart = toPDFiumPoint(*patch.LineStart)
+		pt := toPDFiumPoint(*patch.LineStart)
+		if !pointNearlyEqual(base.LineStart, pt) {
+			geomChanged = true
+		}
+		base.LineStart = pt
 		base.HasLine = true
 	}
 	if patch.LineEnd != nil {
-		base.LineEnd = toPDFiumPoint(*patch.LineEnd)
+		pt := toPDFiumPoint(*patch.LineEnd)
+		if !pointNearlyEqual(base.LineEnd, pt) {
+			geomChanged = true
+		}
+		base.LineEnd = pt
 		base.HasLine = true
 	}
+	// Recompute bounding Rect when line/arrow/ink geometry or stroke width changes
+	// without an explicit Rect so thicker strokes or larger arrowheads are never clipped.
+	if patch.Rect == nil && geomChanged {
+		if base.HasLine || base.Subtype == pdfium.AnnotInk {
+			base.Rect = pdfium.PageRect{}
+		}
+	}
 	return base
+}
+
+func annotationsEqual(a, b pdfium.Annotation) bool {
+	if a.Subtype != b.Subtype || a.Color != b.Color || a.Interior != b.Interior ||
+		a.HasInterior != b.HasInterior || a.HasLine != b.HasLine ||
+		a.Arrow != b.Arrow || a.IsImage != b.IsImage ||
+		a.FontFamily != b.FontFamily || a.Contents != b.Contents {
+		return false
+	}
+	if !nearlyEqual(a.StrokeWidth, b.StrokeWidth) || !nearlyEqual(a.FontSize, b.FontSize) {
+		return false
+	}
+	if !rectNearlyEqual(a.Rect, b.Rect) {
+		return false
+	}
+	if a.HasLine && (!pointNearlyEqual(a.LineStart, b.LineStart) || !pointNearlyEqual(a.LineEnd, b.LineEnd)) {
+		return false
+	}
+	if !slices.Equal(a.Quads, b.Quads) || !strokesEqual(a.Strokes, b.Strokes) {
+		return false
+	}
+	return b.Image == nil && len(b.ImageData) == 0
+}
+
+func nearlyEqual(a, b float32) bool {
+	d := a - b
+	return d > -0.01 && d < 0.01
+}
+
+func pointNearlyEqual(a, b pdfium.PagePoint) bool {
+	return nearlyEqual(a.X, b.X) && nearlyEqual(a.Y, b.Y)
+}
+
+func rectNearlyEqual(a, b pdfium.PageRect) bool {
+	return nearlyEqual(a.X, b.X) && nearlyEqual(a.Y, b.Y) &&
+		nearlyEqual(a.W, b.W) && nearlyEqual(a.H, b.H)
+}
+
+func strokesEqual(a, b [][]pdfium.PagePoint) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !slices.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func isManagedAnnotID(id string) bool {

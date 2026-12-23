@@ -71,7 +71,9 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 | 书签 | `ReadOutline` 在 UI 线程回调 `OutlineResult`。宿主渲染 `Entries`，再把选中的条目传回 `GoToOutline`。 |
 | 元数据 | `ReadMetadata` 异步读取标准 `/Info` 元数据字典（标题、作者、主题、关键词、创建程序、生成程序与日期），并在 UI 线程回调 `DocumentMetadata`。 |
 | 搜索 | `Find` 跳到下一处或上一处匹配。通过 `State.Find` 读取进度和结果，通过 `ClearFind` 清除高亮。 |
-| 外部操作 | `Options.OnLink` 处理经过校验的外部链接。用 `Options.OpenExternal` 和 `Options.CanOpenExternal` 提供打开原文件的操作。 |
+| 选区与右键菜单 | `CopySelection` 复制当前选中文本。设置 `Options.ContextMenu` 可完全替换或禁用内置的默认只读右键菜单。 |
+| 宿主覆盖层 | 设置 `Options.Overlay` 可在可滚动页面画布上方挂载宿主 UI（空白处自动透传点击），并用 `Viewer.PageRectToOverlay` 响应式换算页面坐标与缩放比例。 |
+| 外部操作 | `Options.OnLink` 处理经过校验的外部链接。用 `Options.OpenExternal` 和 `Options.CanOpenExternal` 在默认右键菜单中提供打开原文件项。 |
 
 创建查看器时可设置 `Options.MinZoom` 和 `Options.MaxZoom`。两个边界都以当前适配比例为基准，须在 2^-24 到 8 之间，且范围必须包含 `1`。字段为零时使用对应的默认值 `0.5` 或 `4`。手势、缩放命令和 PDF 跳转都受此范围限制。宿主可读取 `State.MinZoom` 和 `State.MaxZoom`，在到达边界时禁用缩放控件。
 
@@ -83,7 +85,7 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 
 | 能力 | 编辑器 API |
 | --- | --- |
-| 交互工具与样式 | `SetTool`（`ToolSelect`、`ToolHighlight`、`ToolUnderline`、`ToolStrikeout`、`ToolNote`、`ToolInk`、`ToolLine`、`ToolRect`、`ToolCircle`、`ToolArrow`、`ToolTextBox`、`ToolImage`、`ToolCrop`）、`SetPendingImage`、`ToolStyle`、`SetToolStyle`（非零 `Color.A` 按原值应用）、`SelectAnnotation`、`SelectedAnnotation`、`DuplicateSelected`、`EditingText`、`DeleteSelected` |
+| 交互工具与样式 | `SetTool`（`ToolSelect`、`ToolHighlight`、`ToolUnderline`、`ToolStrikeout`、`ToolNote`、`ToolInk`、`ToolLine`、`ToolRect`、`ToolCircle`、`ToolArrow`、`ToolTextBox`、`ToolImage`、`ToolCrop`）、`SetPendingImage`、`ToolStyle`、`SetToolStyle`（非零 `Color.A` 按原值应用）、`SelectAnnotation`、`SelectedAnnotation`、`DuplicateSelected`、`SetHiddenAnnotation`、`EditingText`（AcroForm 文本焦点）、`DeleteSelected`，以及用于宿主自定义文本/便签编辑界面的 `Options.OnEditAnnotation` |
 | 批注 | `ReadAnnotations`、`HighlightSelection`、`AddAnnotation`、`UpdateAnnotation`、`DeleteAnnotation` |
 | 页面操作 | `RotatePages`、`CropPage`、`ApplyCrop`、`ResetCrop`、`InsertBlankPage`、`DeletePages`、`MovePages`、`ImportPages`、`FlattenPage` |
 | 内容插入 | `InsertText`（在后台 worker 线程调用 `Options.FontResolver`，需返回独立的 `.ttf` 字节，不支持 `.ttc` 字体集或 CFF `.otf`）、`InsertImage`（支持 `image.Image` 或 PNG/JPEG 字节，保留透明通道并直通原始 JPEG） |

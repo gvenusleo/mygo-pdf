@@ -345,45 +345,144 @@ func TestEditToolSwitchBlursFormAndClearsStaleFindPage(t *testing.T) {
 	}
 }
 
-func TestEditInlineTextBoxCreationAndCommit(t *testing.T) {
-	v, ed, view, updates := newEditableTestViewer(t, 1)
+func TestEditHostEditRequestAndOverlay(t *testing.T) {
+	loader := testEngine(t)
+	updates := make(chan func(), 64)
+	v := newViewer(func(fn func()) { updates <- fn }, loader)
+	v.options.Editable = true
+	v.editor = newEditor(v)
+	var reqs []EditRequest
+	v.options.OnEditAnnotation = func(req EditRequest) {
+		reqs = append(reqs, req)
+	}
+	overlayOpen := ui.NewSignal(false)
+	overlayText := ui.NewSignal("")
+	var overlayTA *ui.TextAreaElement
+	var lastOverlayRect ui.Rect
+	var lastOverlayScale float32
+	v.options.Overlay = func() {
+		ui.Show(overlayOpen.Get, func() {
+			ta := ui.TextArea(overlayText)
+			ta.Label("Host Overlay Input").Style(
+				s.Position(s.Absolute),
+				s.Left(func() float32 {
+					vr, sc, ok := v.PageRectToOverlay(1, PageRect{X: 40, Y: 50, W: 140, H: 36})
+					if ok {
+						lastOverlayRect, lastOverlayScale = vr, sc
+					}
+					return vr.X
+				}),
+				s.Top(func() float32 {
+					vr, _, _ := v.PageRectToOverlay(1, PageRect{X: 40, Y: 50, W: 140, H: 36})
+					return vr.Y
+				}),
+				s.Width(140), s.Height(36),
+			)
+			overlayTA = ta
+		})
+	}
+	t.Cleanup(func() {
+		v.Close()
+		<-v.Done()
+	})
+	view := ui.NewTester(func() { v.View() }, 800, 600)
+	t.Cleanup(func() { view.Close() })
+	view.Frame()
+	v.LoadBytes(t.Context(), samplePDF(1), OpenDocument)
+	await(t, updates, view, func() bool {
+		return v.document != 0 && v.cache[0].frame != nil && v.metadata[0].data != nil
+	})
+	view.Frame()
+	ed := v.Editor()
 
-	// Clicking with ToolTextBox opens an inline on-page TextArea instead of dropping
-	// hardcoded placeholder text.
+	// 1. Clicking with ToolTextBox fires OnEditAnnotation with Annotation == nil and creates no placeholder.
 	ed.SetTool(ToolTextBox)
 	ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: 80, Y: 120, Button: 0})
 	ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: 80, Y: 120, Button: 0})
 	view.Frame()
-	if !ed.inlineEdit.active || ed.inlineEdit.el == nil || !ed.inlineEdit.el.Valid() {
-		t.Fatalf("expected active mounted inline TextArea, got active=%v el=%v", ed.inlineEdit.active, ed.inlineEdit.el)
+	if len(reqs) != 1 || reqs[0].Kind != AnnotationTextBox || reqs[0].Annotation != nil || reqs[0].Page != 1 {
+		t.Fatalf("ToolTextBox did not emit create EditRequest: %+v", reqs)
 	}
 	if len(ed.annots[0]) != 0 {
-		t.Fatalf("annotation should not be created before inline commit")
+		t.Fatalf("annotation should not be created before host commits")
 	}
 
-	// Typing text and committing creates an AnnotationTextBox with the typed text.
-	ed.inlineEdit.signal.Set("Inline typed text")
-	ed.commitInlineText()
-	await(t, updates, view, func() bool { return v.State().Edit.Revision == 1 })
-	if len(ed.annots[0]) != 1 || ed.annots[0][0].Kind != AnnotationTextBox || ed.annots[0][0].Contents != "Inline typed text" {
-		t.Fatalf("unexpected committed text box: %+v", ed.annots[0])
+	// 2. Host commits via AddAnnotation; double-click and Enter emit edit EditRequests with Annotation != nil.
+	id, err := ed.AddAnnotation(t.Context(), 1, AnnotationSpec{
+		Kind: AnnotationTextBox, Rect: reqs[0].Rect,
+		Color: RGBA{R: 20, G: 20, B: 20, A: 255}, FontSize: 14, Contents: "Host typed text",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	await(t, updates, view, func() bool { return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 })
 
-	// Double-clicking an existing TextBox in ToolSelect opens inline editing and updates it.
 	ed.SetTool(ToolSelect)
 	bounds := v.layout.page(0)
 	a := ed.annots[0][0]
 	cx, cy := v.pageToViewPoint(0, PagePoint{X: a.Rect.X + a.Rect.W/2, Y: a.Rect.Y + a.Rect.H/2}, ui.Rect{W: bounds.W, H: bounds.H})
 	ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: cx, Y: cy, Button: 0, Clicks: 2})
-	view.Frame()
-	if !ed.inlineEdit.active || ed.inlineEdit.annotID != a.ID {
-		t.Fatalf("double-click did not reopen inline editor: active=%v id=%q want=%q", ed.inlineEdit.active, ed.inlineEdit.annotID, a.ID)
+	if len(reqs) != 2 || reqs[1].Annotation == nil || reqs[1].Annotation.ID != id {
+		t.Fatalf("double-click did not emit edit EditRequest: %+v", reqs)
 	}
-	ed.inlineEdit.signal.Set("Edited inline text")
-	ed.commitInlineText()
-	await(t, updates, view, func() bool { return v.State().Edit.Revision == 2 })
-	if ed.annots[0][0].Contents != "Edited inline text" {
-		t.Fatalf("inline edit did not update text box: %+v", ed.annots[0][0])
+	ed.SelectAnnotation(id)
+	if !v.onKey(ui.KeyEvent{Key: ui.KeyEnter}) || len(reqs) != 3 || reqs[2].Annotation == nil || reqs[2].Annotation.ID != id {
+		t.Fatalf("Enter on selected TextBox did not emit EditRequest: %+v", reqs)
+	}
+
+	// 3. Options.Overlay mounts host UI aligned by PageRectToOverlay and updates reactively on zoom.
+	overlayOpen.Set(true)
+	view.Frame()
+	if overlayTA == nil || !overlayTA.Valid() || lastOverlayRect.W <= 0 || lastOverlayScale <= 0 {
+		t.Fatalf("host overlay failed to mount/resolve coordinates: rect=%+v scale=%v", lastOverlayRect, lastOverlayScale)
+	}
+	scaleBefore := lastOverlayScale
+	v.SetZoom(1.5)
+	view.Frame()
+	if lastOverlayScale <= scaleBefore*1.2 {
+		t.Fatalf("PageRectToOverlay did not react to zoom: before=%v after=%v", scaleBefore, lastOverlayScale)
+	}
+
+	// 4. Focusing the host overlay prevents Viewer.onKey from hijacking zoom/delete/undo shortcuts.
+	overlayTA.Focus()
+	view.Frame()
+	zoomBefore := v.State().Zoom
+	for _, ev := range []ui.KeyEvent{
+		{Key: ui.Key0},
+		{Key: ui.KeyMinus},
+		{Key: ui.KeyEqual},
+		{Key: ui.KeyBackspace},
+		{Key: ui.KeyDelete},
+		{Key: ui.KeyZ, Mods: ui.Cmd},
+	} {
+		if v.onKey(ev) {
+			t.Fatalf("v.onKey hijacked key %+v while host overlay had focus", ev)
+		}
+	}
+	if v.State().Zoom != zoomBefore {
+		t.Fatalf("zoom changed from %v to %v while host overlay had focus", zoomBefore, v.State().Zoom)
+	}
+
+	// 5. EditingText reflects AcroForm text focus and shields typing keys from zoom shortcuts.
+	if ed.EditingText() {
+		t.Fatal("EditingText should be false when no AcroForm text field has focus")
+	}
+	ed.formFocusedPage = 0
+	ed.formTextFocused = true
+	if !ed.EditingText() {
+		t.Fatal("EditingText should be true when AcroForm text field has focus")
+	}
+	overlayOpen.Set(false)
+	view.Frame()
+	for _, k := range []ui.Key{ui.Key0, ui.KeyMinus, ui.KeyEqual} {
+		v.onKey(ui.KeyEvent{Key: k})
+	}
+	if v.State().Zoom != zoomBefore {
+		t.Fatalf("zoom changed from %v to %v while AcroForm text field had focus", zoomBefore, v.State().Zoom)
+	}
+	ed.resetFormFocusUI()
+	if ed.EditingText() {
+		t.Fatal("EditingText should be false after resetting form focus")
 	}
 }
 
@@ -642,7 +741,7 @@ func TestEditDarklineParityInteractions(t *testing.T) {
 		t.Fatalf("Cmd+V duplicated textbox mismatch: %+v", pasted)
 	}
 
-	// 4. Hovering a Note sets hoverNote and clearHoverNote clears it.
+	// 4. Hovering a Note reports move cursor without opening an internal hover card.
 	noteID, err := ed.AddAnnotation(t.Context(), 1, AnnotationSpec{
 		Kind: AnnotationNote, Rect: PageRect{X: 200, Y: 80, W: 24, H: 24},
 		Color: RGBA{R: 255, G: 204, B: 0, A: 255}, Contents: "Hover body",
@@ -653,13 +752,8 @@ func TestEditDarklineParityInteractions(t *testing.T) {
 	await(t, updates, view, func() bool { return v.State().Edit.Revision == 4 && len(ed.annots[0]) == 4 })
 	bounds := v.layout.page(0)
 	nx, ny := v.pageToViewPoint(0, PagePoint{X: 212, Y: 92}, ui.Rect{W: bounds.W, H: bounds.H})
-	ed.selectCursor(0, nx, ny, bounds)
-	if ed.hoverNote != noteID || ed.hoverNotePage != 0 {
-		t.Fatalf("hovering note did not set hoverNote: got id=%q page=%d want %q", ed.hoverNote, ed.hoverNotePage, noteID)
-	}
-	ed.clearHoverNote(0)
-	if ed.hoverNote != "" {
-		t.Fatalf("clearHoverNote did not clear hoverNote: %q", ed.hoverNote)
+	if cur, ok := ed.selectCursor(0, nx, ny, bounds); !ok || cur != s.CursorMove {
+		t.Fatalf("hovering note cursor = (%v, %v), want (CursorMove, true) for note %q", cur, ok, noteID)
 	}
 
 	// 5. Shift corner resize on Rect preserves aspect ratio.
@@ -724,40 +818,28 @@ func TestEditReviewRegressionGuards(t *testing.T) {
 		t.Fatalf("ToolRect lost blue default after StrokeWidth update: %+v", got)
 	}
 
-	// 3. Unmodified/Shift '-', '=', '0' must NOT zoom the PDF while inline editing or form editing.
-	ed.SetTool(ToolTextBox)
-	ed.beginInlineTextNew(0, PageRect{X: 40, Y: 40, W: 160, H: 36})
-	view.Frame()
-	if !ed.EditingText() {
-		t.Fatal("EditingText() should be true during inline text editing")
-	}
-	origZoom := v.State().Zoom
-	for _, k := range []ui.Key{ui.Key0, ui.KeyMinus, ui.KeyEqual} {
-		if v.onKey(ui.KeyEvent{Key: k}) || v.onKey(ui.KeyEvent{Key: k, Mods: ui.Shift}) {
-			t.Fatalf("v.onKey hijacked typing key %v while inline editing", k)
-		}
-	}
-	if v.State().Zoom != origZoom {
-		t.Fatalf("zoom changed from %v to %v while typing inside inline editor", origZoom, v.State().Zoom)
-	}
-	ed.cancelInlineText()
-
-	// 4. First Escape while editing an existing TextBox cancels immediately and clears dragBase.
+	// 3. SetHiddenAnnotation hides an existing TextBox via dragBase and restores cleanly.
 	tbID, err := ed.AddAnnotation(t.Context(), 1, AnnotationSpec{
 		Kind: AnnotationTextBox, Rect: PageRect{X: 40, Y: 100, W: 140, H: 36},
-		Color: RGBA{R: 20, G: 20, B: 20, A: 255}, FontSize: 14, Contents: "Esc test",
+		Color: RGBA{R: 20, G: 20, B: 20, A: 255}, FontSize: 14, Contents: "Hide test",
 	})
 	if err != nil {
 		t.Fatalf("AddAnnotation: %v", err)
 	}
 	await(t, updates, view, func() bool { return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 })
-	ed.beginInlineTextEdit(0, ed.annots[0][0])
-	view.Frame()
-	if !v.onKey(ui.KeyEvent{Key: ui.KeyEscape}) || ed.inlineEdit.active {
-		t.Fatalf("first Escape did not cancel existing TextBox inline editor: active=%v", ed.inlineEdit.active)
-	}
+	ed.SetHiddenAnnotation(tbID)
+	await(t, updates, view, func() bool { return ed.dragBaseForPage(v.document, 0) != nil })
+	ed.SetHiddenAnnotation("")
 	if ed.dragBaseForPage(v.document, 0) != nil {
-		t.Fatal("dragBase remained after Escape canceled inline edit")
+		t.Fatal("dragBase remained after SetHiddenAnnotation cleared")
+	}
+
+	// 4. PageRectToOverlay returns valid coordinates for page 1 and false for out-of-range pages.
+	if vr, sc, ok := v.PageRectToOverlay(1, ed.annots[0][0].Rect); !ok || vr.W <= 0 || sc <= 0 {
+		t.Fatalf("PageRectToOverlay(1, rect) = (%+v, %v, %v), want valid rect", vr, sc, ok)
+	}
+	if _, _, ok := v.PageRectToOverlay(99, PageRect{W: 10, H: 10}); ok {
+		t.Fatal("PageRectToOverlay should return false for invalid page")
 	}
 
 	// 5. SelectedAnnotation / SelectedPage / HasPendingCrop / HasSelection reflect live state.

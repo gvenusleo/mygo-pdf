@@ -500,7 +500,7 @@ func TestAdjacentTilesFillTheirLayoutBoxes(t *testing.T) {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(0, 0, 0, 1))).Children(func() {
 			ui.Box().Style(s.Position(s.Absolute), s.Left(bounds.X), s.Top(bounds.Y), s.Width(bounds.W), s.Height(bounds.H), s.Overflow(s.Clip)).
 				Draw(func(p *ui.Painter, r ui.Rect) {
-					v.paintTiles(p, r, 0, v.tileKeys, nil, image.Point{})
+					v.paintTiles(p, r, 0, v.tileKeys)
 				})
 		})
 	}, 610, 330)
@@ -531,7 +531,7 @@ func TestTileEdgesMatchPainterRounding(t *testing.T) {
 	bounds := ui.Rect{W: 512, H: 255.74975}
 	view := ui.NewTester(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGB(0, 0, 0))).Draw(func(p *ui.Painter, _ ui.Rect) {
-			v.paintTiles(p, bounds, 0, []rasterKey{left, right}, nil, image.Point{})
+			v.paintTiles(p, bounds, 0, []rasterKey{left, right})
 			p.Fill(ui.Rect{X: bounds.W, W: 10, H: bounds.H}, white, 0)
 		})
 	}, 522, 260)

@@ -76,7 +76,8 @@ const (
 	ToolCrop
 )
 
-// ToolStyle configures visual defaults for newly created annotations.
+// ToolStyle configures visual defaults for interactive markup and drawing tools
+// (Highlight, Underline, Strikeout, Note, Ink, Rect, Circle, Line, Arrow).
 // A zero Color (A == 0) selects each tool's built-in semantic default color.
 // When Color.A > 0, Color is applied verbatim without overriding its alpha channel.
 type ToolStyle struct {
@@ -84,8 +85,6 @@ type ToolStyle struct {
 	FillColor   RGBA
 	HasFill     bool
 	StrokeWidth float32
-	FontSize    float32
-	FontFamily  string
 }
 
 // DefaultToolStyle returns balanced defaults for interactive markup and drawing.
@@ -93,8 +92,21 @@ type ToolStyle struct {
 func DefaultToolStyle() ToolStyle {
 	return ToolStyle{
 		StrokeWidth: 2,
-		FontSize:    12,
 	}
+}
+
+// EditRequest describes a user-initiated request to create or edit a text or
+// note annotation delivered to [Options.OnEditAnnotation].
+type EditRequest struct {
+	// Page is the 1-based page number.
+	Page int
+	// Kind is [AnnotationTextBox] or [AnnotationNote].
+	Kind AnnotationKind
+	// Rect is the target annotation rectangle in displayed page coordinates.
+	Rect PageRect
+	// Annotation is non-nil when editing an existing annotation (or a newly
+	// created [AnnotationNote]), and nil when creating a new [AnnotationTextBox].
+	Annotation *Annotation
 }
 
 // EditState is a comparable snapshot of the viewer's editing state reported in [State.Edit].

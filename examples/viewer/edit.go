@@ -57,10 +57,253 @@ var (
 
 func (d *demo) editVisibilityChanged() {
 	if !d.showEdit.Peek() {
+		d.cancelOverlayEdit()
 		if ed := d.viewer.Editor(); ed != nil {
 			ed.SetTool(pdf.ToolSelect)
 		}
 	}
+}
+
+type hostOverlayEdit struct {
+	active     bool
+	page       int
+	kind       pdf.AnnotationKind
+	annotID    pdf.AnnotationID
+	origText   string
+	rect       pdf.PageRect
+	color      pdf.RGBA
+	fillColor  pdf.RGBA
+	hasFill    bool
+	fontSize   float32
+	fontFamily string
+}
+
+func (d *demo) beginOverlayEdit(req pdf.EditRequest) {
+	prev := d.overlayEdit.Peek()
+	prevField := d.overlayField
+	d.commitOverlayEdit()
+	ed := d.viewer.Editor()
+	if ed == nil {
+		return
+	}
+	ov := hostOverlayEdit{
+		active:   true,
+		page:     req.Page,
+		kind:     req.Kind,
+		rect:     req.Rect,
+		color:    pdf.RGBA{R: 20, G: 20, B: 20, A: 255},
+		fontSize: d.textFontSize.Peek(),
+	}
+	if idx := d.annotColorIdx.Peek(); idx > 0 && idx < len(editSwatches) {
+		ov.color = editSwatches[idx].color
+	}
+	if req.Annotation != nil {
+		a := *req.Annotation
+		ov.annotID = a.ID
+		ov.origText = a.Contents
+		ov.rect = a.Rect
+		if a.Color.A > 0 {
+			ov.color = a.Color
+		}
+		ov.fillColor = a.FillColor
+		ov.hasFill = a.HasFill
+		if a.FontSize > 0 {
+			ov.fontSize = a.FontSize
+		}
+		ov.fontFamily = a.FontFamily
+		if a.Kind == pdf.AnnotationTextBox {
+			ed.SetHiddenAnnotation(a.ID)
+		}
+	}
+	d.overlayText.Set(ov.origText)
+	d.overlayEdit.Set(ov)
+	ui.Flush()
+	// When switching directly between two overlays of the same kind, ui.Show
+	// keeps the existing mounted TextArea instead of re-running its builder.
+	if d.overlayField == nil && prev.active && prev.kind == req.Kind && prevField != nil && prevField.Valid() {
+		d.overlayField = prevField
+	}
+	if d.overlayField != nil && d.overlayField.Valid() {
+		d.overlayField.Focus()
+		end := len(ov.origText)
+		d.overlayField.SetTextSelection(end, end)
+	}
+}
+
+func (d *demo) cancelOverlayEdit() {
+	ov := d.overlayEdit.Peek()
+	if !ov.active {
+		return
+	}
+	d.overlayEdit.Set(hostOverlayEdit{})
+	d.overlayField = nil
+	if ed := d.viewer.Editor(); ed != nil {
+		ed.SetHiddenAnnotation("")
+	}
+}
+
+func (d *demo) commitOverlayEdit() {
+	ov := d.overlayEdit.Peek()
+	if !ov.active {
+		return
+	}
+	d.overlayEdit.Set(hostOverlayEdit{})
+	d.overlayField = nil
+	ed := d.viewer.Editor()
+	if ed == nil {
+		return
+	}
+	ed.SetHiddenAnnotation("")
+	text := strings.TrimRight(d.overlayText.Peek(), "\r\n")
+	if ov.kind == pdf.AnnotationNote {
+		if ov.annotID != "" && text != ov.origText {
+			d.runEdit(ed.UpdateAnnotation(d.ctx, ov.page, ov.annotID, pdf.AnnotationPatch{Contents: &text}))
+		}
+		return
+	}
+	if ov.annotID == "" {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		_, err := ed.AddAnnotation(d.ctx, ov.page, pdf.AnnotationSpec{
+			Kind:      pdf.AnnotationTextBox,
+			Rect:      ov.rect,
+			Color:     ov.color,
+			FillColor: ov.fillColor,
+			HasFill:   ov.hasFill,
+			FontSize:  ov.fontSize,
+			Contents:  text,
+		})
+		d.runEdit(err)
+		return
+	}
+	if text != ov.origText {
+		d.runEdit(ed.UpdateAnnotation(d.ctx, ov.page, ov.annotID, pdf.AnnotationPatch{Contents: &text}))
+	}
+}
+
+func (d *demo) viewOverlay() {
+	ui.Show(func() bool {
+		ov := d.overlayEdit.Get()
+		return ov.active && ov.kind == pdf.AnnotationNote
+	}, d.viewNoteOverlay)
+	ui.Show(func() bool {
+		ov := d.overlayEdit.Get()
+		return ov.active && ov.kind == pdf.AnnotationTextBox
+	}, d.viewTextBoxOverlay)
+}
+
+func (d *demo) viewTextBoxOverlay() {
+	const border = float32(1.5)
+	rectOf := func() (hostOverlayEdit, ui.Rect, float32) {
+		ov := d.overlayEdit.Get()
+		vr, sc, ok := d.viewer.PageRectToOverlay(ov.page, ov.rect)
+		if !ok {
+			return ov, ui.Rect{}, 1
+		}
+		return ov, vr, sc
+	}
+	var focusedOnce bool
+	ta := ui.TextArea(d.overlayText).
+		Placeholder("Type text…").
+		OnSubmit(d.commitOverlayEdit)
+	ta.Label("Text annotation").
+		Style(
+			s.Position(s.Absolute),
+			s.MinWidth(0), s.MinHeight(0),
+			s.Left(func() float32 { _, vr, _ := rectOf(); return vr.X - border }),
+			s.Top(func() float32 { _, vr, _ := rectOf(); return vr.Y - border }),
+			s.Width(func() float32 { _, vr, _ := rectOf(); return max(vr.W+2*border, 80) }),
+			s.Height(func() float32 {
+				ov, vr, sc := rectOf()
+				fontPx := max(float32(4), ov.fontSize*sc)
+				return max(vr.H+2*border, fontPx*1.5+8*sc+2*border)
+			}),
+			s.Background(func() s.Color {
+				ov := d.overlayEdit.Get()
+				if ov.hasFill && ov.fillColor.A > 0 {
+					return s.RGBA(ov.fillColor.R, ov.fillColor.G, ov.fillColor.B, float32(ov.fillColor.A)/255)
+				}
+				return s.Palette.Surface
+			}),
+			s.TextColor(func() s.Color {
+				ov := d.overlayEdit.Get()
+				return s.RGBA(ov.color.R, ov.color.G, ov.color.B, float32(ov.color.A)/255)
+			}),
+			s.Font(func() string {
+				ov := d.overlayEdit.Get()
+				if ov.fontFamily != "" || hasNonASCII(d.overlayText.Get()) {
+					if fam := systemCJKFontFamily(); fam != "" {
+						return fam
+					}
+					if ov.fontFamily != "" {
+						return ov.fontFamily
+					}
+				}
+				return "Helvetica"
+			}),
+			s.FontSize(func() float32 { ov, _, sc := rectOf(); return max(float32(4), ov.fontSize*sc) }),
+			s.LineHeight(1.25),
+			s.Padding(func() float32 { _, _, sc := rectOf(); return 4 * sc }),
+			s.BorderWidth(border),
+			s.BorderColor(s.Palette.Accent),
+			s.Radius(4),
+		).
+		OnFocus(func(focused bool) {
+			if focused {
+				focusedOnce = true
+			} else if focusedOnce && d.overlayEdit.Peek().active {
+				d.commitOverlayEdit()
+			}
+		}).
+		OnShortcut(0, ui.KeyEscape, d.cancelOverlayEdit)
+	d.overlayField = ta
+}
+
+func (d *demo) viewNoteOverlay() {
+	const popoverW = float32(220)
+	rectOf := func() (hostOverlayEdit, ui.Rect) {
+		ov := d.overlayEdit.Get()
+		vr, _, ok := d.viewer.PageRectToOverlay(ov.page, ov.rect)
+		if !ok {
+			return ov, ui.Rect{}
+		}
+		return ov, vr
+	}
+	ui.Column().
+		Style(
+			s.Position(s.Absolute),
+			s.Left(func() float32 {
+				ov, vr := rectOf()
+				// Flip to the left of the note icon when placed on the right side
+				// so the popover stays inside the scrollable page canvas.
+				if ov.rect.X >= 280 && vr.X >= popoverW+16 {
+					return vr.X - popoverW - 8
+				}
+				return max(float32(8), vr.X+vr.W+8)
+			}),
+			s.Top(func() float32 { _, vr := rectOf(); return max(float32(8), vr.Y) }),
+			s.Width(popoverW),
+			s.Gap(6), s.Padding(8), s.Radius(8),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+			s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.16)}),
+		).
+		Children(func() {
+			ta := ui.TextArea(d.overlayText).
+				Placeholder("Add note…").
+				OnSubmit(d.commitOverlayEdit)
+			ta.Label("Note annotation").
+				Style(s.Width(s.Fill), s.Height(76), s.Padding(6), s.FontSize(12), s.LineHeight(1.35)).
+				OnShortcut(0, ui.KeyEscape, d.cancelOverlayEdit)
+			d.overlayField = ta
+			ui.Row().Style(s.Justify(s.End), s.Gap(6)).Children(func() {
+				ui.Button("Cancel").Style(s.Height(24), s.PaddingX(8), s.FontSize(12)).
+					OnClick(d.cancelOverlayEdit)
+				ui.PrimaryButton("Save").Style(s.Height(24), s.PaddingX(10), s.FontSize(12)).
+					OnClick(d.commitOverlayEdit)
+			})
+		})
 }
 
 func (d *demo) runEdit(err error) {
@@ -116,10 +359,10 @@ func (d *demo) editBar() {
 		d.colorSwatches(ed, disabled)
 		ui.Button("Undo").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 			Disabled(func() bool { return disabled() || !d.status.Get().Edit.CanUndo }).
-			OnClick(func() { d.runEdit(ed.Undo(d.ctx)) })
+			OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.Undo(d.ctx)) })
 		ui.Button("Redo").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 			Disabled(func() bool { return disabled() || !d.status.Get().Edit.CanRedo }).
-			OnClick(func() { d.runEdit(ed.Redo(d.ctx)) })
+			OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.Redo(d.ctx)) })
 		ui.MenuButton("Pages", d.pagesMenu).Style(s.Height(controlSize-2), s.FontSize(12)).
 			Disabled(disabled)
 	}).Label("Editing tools").Style(s.Width(s.Fill), s.Wrap(true), s.Gap(4), s.Padding(0, chromeInset, 6))
@@ -399,12 +642,10 @@ func (d *demo) fontSizeButtons(ed *pdf.Editor) {
 				s.When(active, s.Background(s.Palette.SurfacePressed)),
 			).
 			OnClick(func() {
+				d.textFontSize.Set(sz)
 				if ed == nil {
 					return
 				}
-				st := ed.ToolStyle()
-				st.FontSize = sz
-				ed.SetToolStyle(st)
 				if sel := d.selectedAnnot.Peek(); sel.ID != "" && sel.Page > 0 {
 					fs := sz
 					d.runEdit(ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{FontSize: &fs}))
@@ -460,6 +701,81 @@ func (d *demo) syncSelectedAnnotation(_ pdf.State) {
 	}
 }
 
+func (d *demo) contextMenu(m *ui.Menu) {
+	st := d.viewer.State()
+	gen := st.DisplayedGeneration
+	valid := func() bool { return d.viewer.State().DisplayedGeneration == gen }
+	ed := d.viewer.Editor()
+	m.Item("Copy").Shortcut(ui.Cmd, ui.KeyC).Disabled(!st.HasSelection).OnClick(func() {
+		if valid() {
+			d.viewer.CopySelection()
+		}
+	})
+	if ed != nil && st.Edit.CanAnnotate {
+		if st.HasSelection {
+			m.Separator()
+			m.Item("Highlight").OnClick(func() {
+				if !valid() {
+					return
+				}
+				_, err := ed.HighlightSelection(d.ctx, pdf.MarkupHighlight, pdf.RGBA{})
+				d.runEdit(err)
+			})
+			m.Item("Underline").OnClick(func() {
+				if !valid() {
+					return
+				}
+				_, err := ed.HighlightSelection(d.ctx, pdf.MarkupUnderline, pdf.RGBA{})
+				d.runEdit(err)
+			})
+			m.Item("Strikeout").OnClick(func() {
+				if !valid() {
+					return
+				}
+				_, err := ed.HighlightSelection(d.ctx, pdf.MarkupStrikeout, pdf.RGBA{})
+				d.runEdit(err)
+			})
+		}
+		if st.Edit.Selected != "" {
+			m.Separator()
+			m.Item("Duplicate annotation").OnClick(func() {
+				if !valid() {
+					return
+				}
+				_, err := ed.DuplicateSelected(d.ctx)
+				d.runEdit(err)
+			})
+			m.Item("Delete annotation").OnClick(func() {
+				if !valid() {
+					return
+				}
+				d.runEdit(ed.DeleteSelected(d.ctx))
+			})
+		}
+	}
+	m.Separator()
+	m.Item("Zoom in").Disabled(st.Zoom >= st.MaxZoom).OnClick(func() {
+		if valid() {
+			d.viewer.SetZoom(st.Zoom * 1.25)
+		}
+	})
+	m.Item("Zoom out").Disabled(st.Zoom <= st.MinZoom).OnClick(func() {
+		if valid() {
+			d.viewer.SetZoom(st.Zoom / 1.25)
+		}
+	})
+	m.Item("Fit width").Disabled(st.Zoom == 1 && st.Fit == pdf.FitWidth).OnClick(func() {
+		if valid() {
+			d.viewer.SetFit(pdf.FitWidth)
+		}
+	})
+	m.Item("Fit page").Disabled(st.Zoom == 1 && st.Fit == pdf.FitPage).OnClick(func() {
+		if valid() {
+			d.viewer.SetFit(pdf.FitPage)
+		}
+	})
+}
+
 func matchColorSwatch(c pdf.RGBA) int {
 	if c.A == 0 {
 		return -1
@@ -480,7 +796,8 @@ func (d *demo) textFieldFocused() bool {
 	return (d.pageField != nil && d.pageField.Focused()) ||
 		(d.findField != nil && d.findField.Focused()) ||
 		(d.passwordField != nil && d.passwordField.Focused()) ||
-		(d.annotField != nil && d.annotField.Focused())
+		(d.annotField != nil && d.annotField.Focused()) ||
+		(d.overlayField != nil && d.overlayField.Focused())
 }
 
 func (d *demo) undoShortcut() {
@@ -489,6 +806,7 @@ func (d *demo) undoShortcut() {
 		return
 	}
 	if ed := d.viewer.Editor(); ed != nil {
+		d.cancelOverlayEdit()
 		d.runEdit(ed.Undo(d.ctx))
 	}
 }
@@ -499,6 +817,7 @@ func (d *demo) redoShortcut() {
 		return
 	}
 	if ed := d.viewer.Editor(); ed != nil {
+		d.cancelOverlayEdit()
 		d.runEdit(ed.Redo(d.ctx))
 	}
 }
@@ -541,16 +860,16 @@ func (d *demo) pagesMenu(menu *ui.Menu) {
 	page := st.Page
 	canAssemble := st.Edit.CanAssemble
 	canModify := st.Edit.CanModify
-	menu.Item("Rotate page 90° CW").Disabled(!canAssemble).OnClick(func() { d.runEdit(ed.RotatePages(d.ctx, []int{page}, 1)) })
-	menu.Item("Reset page crop").Disabled(!canModify).OnClick(func() { d.runEdit(ed.ResetCrop(d.ctx, []int{page})) })
+	menu.Item("Rotate page 90° CW").Disabled(!canAssemble).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.RotatePages(d.ctx, []int{page}, 1)) })
+	menu.Item("Reset page crop").Disabled(!canModify).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.ResetCrop(d.ctx, []int{page})) })
 	menu.Separator()
-	menu.Item("Insert blank page after").Disabled(!canAssemble).OnClick(func() { d.runEdit(ed.InsertBlankPage(d.ctx, page, pdf.PageSize{})) })
-	menu.Item("Import PDF after…").Disabled(!canAssemble).OnClick(func() { d.importAfter(page) })
-	menu.Item("Move page up").Disabled(!canAssemble || page <= 1).OnClick(func() { d.runEdit(ed.MovePages(d.ctx, []int{page}, page-1)) })
-	menu.Item("Move page down").Disabled(!canAssemble || page >= st.PageCount).OnClick(func() { d.runEdit(ed.MovePages(d.ctx, []int{page}, page+1)) })
-	menu.Item("Delete page").Disabled(!canAssemble || st.PageCount <= 1).OnClick(func() { d.runEdit(ed.DeletePages(d.ctx, []int{page})) })
+	menu.Item("Insert blank page after").Disabled(!canAssemble).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.InsertBlankPage(d.ctx, page, pdf.PageSize{})) })
+	menu.Item("Import PDF after…").Disabled(!canAssemble).OnClick(func() { d.cancelOverlayEdit(); d.importAfter(page) })
+	menu.Item("Move page up").Disabled(!canAssemble || page <= 1).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.MovePages(d.ctx, []int{page}, page-1)) })
+	menu.Item("Move page down").Disabled(!canAssemble || page >= st.PageCount).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.MovePages(d.ctx, []int{page}, page+1)) })
+	menu.Item("Delete page").Disabled(!canAssemble || st.PageCount <= 1).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.DeletePages(d.ctx, []int{page})) })
 	menu.Separator()
-	menu.Item("Flatten page").Disabled(!canModify).OnClick(func() { d.runEdit(ed.FlattenPage(d.ctx, page, pdf.FlattenDisplay)) })
+	menu.Item("Flatten page").Disabled(!canModify).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.FlattenPage(d.ctx, page, pdf.FlattenDisplay)) })
 	menu.Item("Export current page…").OnClick(func() { d.exportPage(page) })
 }
 
@@ -878,6 +1197,28 @@ func cleanupTempFile(tmp *os.File) {
 	_ = os.Remove(path)
 }
 
+type systemFontCandidate struct {
+	family string
+	path   string
+}
+
+var (
+	cjkFontFamilyOnce sync.Once
+	cjkFontFamilyName string
+)
+
+func systemCJKFontFamily() string {
+	cjkFontFamilyOnce.Do(func() {
+		for _, c := range systemFontCandidates() {
+			if info, err := os.Stat(c.path); err == nil && info.Size() > 0 {
+				cjkFontFamilyName = c.family
+				return
+			}
+		}
+	})
+	return cjkFontFamilyName
+}
+
 func systemFontResolver() func(family, sample string) ([]byte, error) {
 	var once sync.Once
 	var cached []byte
@@ -886,8 +1227,8 @@ func systemFontResolver() func(family, sample string) ([]byte, error) {
 			return nil, nil
 		}
 		once.Do(func() {
-			for _, p := range systemFontCandidates() {
-				if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			for _, c := range systemFontCandidates() {
+				if data, err := os.ReadFile(c.path); err == nil && len(data) > 0 {
 					cached = data
 					return
 				}
@@ -906,24 +1247,24 @@ func hasNonASCII(s string) bool {
 	return false
 }
 
-func systemFontCandidates() []string {
+func systemFontCandidates() []systemFontCandidate {
 	switch runtime.GOOS {
 	case "darwin":
-		return []string{
-			"/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-			"/Library/Fonts/Arial Unicode.ttf",
+		return []systemFontCandidate{
+			{family: "Arial Unicode MS", path: "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"},
+			{family: "Arial Unicode MS", path: "/Library/Fonts/Arial Unicode.ttf"},
 		}
 	case "windows":
-		return []string{
-			`C:\Windows\Fonts\simhei.ttf`,
-			`C:\Windows\Fonts\arialuni.ttf`,
+		return []systemFontCandidate{
+			{family: "SimHei", path: `C:\Windows\Fonts\simhei.ttf`},
+			{family: "Arial Unicode MS", path: `C:\Windows\Fonts\arialuni.ttf`},
 		}
 	default:
 		// PDFium FPDFText_LoadFont requires standalone TrueType (.ttf), not .ttc collections.
-		return []string{
-			"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
-			"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-			"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		return []systemFontCandidate{
+			{family: "Noto Sans CJK SC", path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf"},
+			{family: "Noto Sans", path: "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"},
+			{family: "DejaVu Sans", path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"},
 		}
 	}
 }

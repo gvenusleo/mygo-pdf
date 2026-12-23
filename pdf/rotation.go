@@ -10,7 +10,6 @@ func (v *Viewer) SetRotation(quarterTurns int) {
 		return
 	}
 	if v.editor != nil {
-		v.editor.commitInlineText()
 		v.editor.cancelActiveDrag()
 	}
 	anchor, selected := v.centerAnchor(), v.selectedPage()
@@ -25,6 +24,9 @@ func (v *Viewer) SetRotation(quarterTurns int) {
 	v.pointer = pointerDrag{}
 	v.clearTiles()
 	v.setRasterDemand(nil, -1, 0, nil)
+	if v.editor != nil {
+		v.editor.refreshHiddenDragBase()
+	}
 	v.redraw()
 }
 

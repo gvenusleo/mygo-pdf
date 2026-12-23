@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gvenusleo/mygo-pdf/internal/render"
 )
@@ -583,5 +585,142 @@ func TestArrowEndpointsSurviveRotateAndCrop(t *testing.T) {
 	if math.Abs(float64(a.LineStart.X-320)) > 2 || math.Abs(float64(a.LineEnd.X-320)) > 2 ||
 		math.Abs(float64(a.LineStart.Y-60)) > 2 || math.Abs(float64(a.LineEnd.Y-180)) > 2 {
 		t.Fatalf("rotated arrow endpoints drifted: start=%+v end=%+v rect=%+v", a.LineStart, a.LineEnd, a.Rect)
+	}
+}
+
+func TestRenderAnnotDragLayersSpriteAndAlpha(t *testing.T) {
+	e := loadTestEngine(t)
+	ctx := t.Context()
+	doc, err := e.OpenBytes(ctx, 203, loadSamplePDF(t), "")
+	if err != nil {
+		t.Fatalf("OpenBytes: %v", err)
+	}
+	defer e.Close(doc)
+
+	// Place a translucent red rect AND a FreeText right on top of sample.pdf page 0 (which has page text).
+	if err := e.AddAnnotation(ctx, doc, 0, Annotation{
+		ID: "drag-rect", Subtype: AnnotSquare,
+		Rect:        PageRect{X: 40, Y: 40, W: 100, H: 60},
+		Color:       RGBA{220, 20, 20, 128},
+		Interior:    RGBA{220, 20, 20, 128},
+		HasInterior: true,
+		StrokeWidth: 2,
+	}, nil); err != nil {
+		t.Fatalf("AddAnnotation rect: %v", err)
+	}
+	if err := e.AddAnnotation(ctx, doc, 0, Annotation{
+		ID: "drag-text", Subtype: AnnotFreeText,
+		Rect:     PageRect{X: 40, Y: 120, W: 180, H: 40},
+		Color:    RGBA{20, 20, 220, 255},
+		FontSize: 16,
+		Contents: "Sprite Hello World",
+	}, nil); err != nil {
+		t.Fatalf("AddAnnotation text: %v", err)
+	}
+
+	sz := doc.Pages[0]
+	fullW, fullH := int(sz.Width), int(sz.Height)
+
+	// 1. Check translucent rect sprite pixel values and transparency outside rect.
+	rectKey := render.Key{Document: doc.ID, Page: 0, Size: image.Pt(fullW, fullH), Tile: image.Rect(20, 20, 160, 120)}
+	layers, err := e.RenderAnnotDragLayers(ctx, doc, rectKey, "drag-rect", true)
+	if err != nil {
+		t.Fatalf("RenderAnnotDragLayers rect: %v", err)
+	}
+	if layers.Under == nil || layers.Sprite == nil {
+		t.Fatalf("expected non-nil Under and Sprite: under=%v sprite=%v", layers.Under != nil, layers.Sprite != nil)
+	}
+	// Corner (2,2) is outside the rect (which starts at local (20,20)): must be fully transparent (A==0), proving page content was stripped.
+	if c := layers.Sprite.NRGBAAt(2, 2); c.A != 0 {
+		t.Fatalf("sprite outside annotation is not transparent: %+v", c)
+	}
+	// Center of rect at local (70, 50) must have translucent red fill with straight alpha (R > A).
+	mid := layers.Sprite.NRGBAAt(70, 50)
+	t.Logf("translucent rect sprite center pixel: %+v", mid)
+	if mid.A < 100 || mid.A > 155 || mid.R < 190 {
+		t.Fatalf("unexpected translucent rect sprite pixel (straight RGBA expected): %+v", mid)
+	}
+
+	// 2. Check FreeText sprite contains blue text pixels and excludes drag-rect and page content.
+	textKey := render.Key{Document: doc.ID, Page: 0, Size: image.Pt(fullW, fullH), Tile: image.Rect(30, 110, 230, 170)}
+	textLayers, err := e.RenderAnnotDragLayers(ctx, doc, textKey, "drag-text", true)
+	if err != nil {
+		t.Fatalf("RenderAnnotDragLayers text: %v", err)
+	}
+	if textLayers.Sprite == nil {
+		t.Fatal("expected non-nil FreeText sprite")
+	}
+	blueCount := 0
+	for y := 0; y < textLayers.Sprite.Bounds().Dy(); y++ {
+		for x := 0; x < textLayers.Sprite.Bounds().Dx(); x++ {
+			c := textLayers.Sprite.NRGBAAt(x, y)
+			if c.A > 128 && c.B > 180 && c.R < 80 {
+				blueCount++
+			}
+		}
+	}
+	t.Logf("FreeText sprite blue pixels: %d, corner=%+v", blueCount, textLayers.Sprite.NRGBAAt(1, 1))
+	if blueCount < 50 {
+		t.Fatalf("FreeText sprite missing rendered text pixels: count=%d", blueCount)
+	}
+	if c := textLayers.Sprite.NRGBAAt(1, 1); c.A != 0 {
+		t.Fatalf("FreeText sprite corner not transparent: %+v", c)
+	}
+}
+
+func TestAnnotModDateAndWrapBreaks(t *testing.T) {
+	// 1. Verify /M PDF date format and persisted /M string on add/update.
+	now := time.Date(2026, 12, 23, 14, 5, 9, 0, time.UTC)
+	if got := formatPDFDate(now); got != "D:20261223140509Z00'00'" {
+		t.Fatalf("formatPDFDate = %q", got)
+	}
+	e := loadTestEngine(t)
+	ctx := t.Context()
+	data := loadSamplePDF(t)
+	doc, err := e.OpenBytes(ctx, 204, data, "")
+	if err != nil {
+		t.Fatalf("OpenBytes: %v", err)
+	}
+	defer e.Close(doc)
+	if err := e.AddAnnotation(ctx, doc, 0, Annotation{
+		ID:       "m-test",
+		Subtype:  AnnotText,
+		Rect:     PageRect{X: 20, Y: 20, W: 20, H: 20},
+		Color:    RGBA{R: 255, G: 204, B: 0, A: 255},
+		Contents: "note",
+	}, nil); err != nil {
+		t.Fatalf("AddAnnotation: %v", err)
+	}
+	mu.Lock()
+	page, release := e.acquirePage(doc, 0)
+	annot, idx := e.findAnnotByID(page, 0, "m-test")
+	var mVal string
+	if idx >= 0 {
+		mVal = e.annotString(annot, "M")
+		e.closeAnnot(annot)
+	}
+	release(true)
+	mu.Unlock()
+	if !strings.HasPrefix(mVal, "D:") || !strings.HasSuffix(mVal, "Z00'00'") {
+		t.Fatalf("expected ISO 32000-1 /M date on annotation, got %q", mVal)
+	}
+
+	// 2. Verify wrapParagraph handles exact CJK fit and Latin word boundaries cleanly.
+	fixedWidth := func(s string) float32 { return float32(len([]rune(s))) * 10 }
+	cjkLines := wrapParagraph("中文测试", 20, fixedWidth)
+	if len(cjkLines) != 2 || cjkLines[0] != "中文" || cjkLines[1] != "测试" {
+		t.Fatalf("wrapParagraph CJK = %#v, want [中文 测试]", cjkLines)
+	}
+	latinLines := wrapParagraph("hello world", 50, fixedWidth)
+	if len(latinLines) != 2 || latinLines[0] != "hello" || latinLines[1] != "world" {
+		t.Fatalf("wrapParagraph Latin = %#v, want [hello world]", latinLines)
+	}
+	mixed := []rune("hello 中文文本")
+	if got := lastBreakIndex(mixed); got != len(mixed)-1 {
+		t.Fatalf("expected CJK rightmost break %d for %q, got %d", len(mixed)-1, string(mixed), got)
+	}
+	latin := []rune("hello worl")
+	if got := lastBreakIndex(latin); got != 5 {
+		t.Fatalf("expected space break 5 for %q, got %d", string(latin), got)
 	}
 }

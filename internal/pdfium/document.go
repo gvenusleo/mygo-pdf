@@ -378,6 +378,36 @@ func (e *Engine) drawPage(ctx context.Context, doc *Document, page uintptr, key 
 	return img, nil
 }
 
+// renderTransparentPage renders key.Region() of page onto a transparent bitmap
+// (alpha 0 where nothing is painted). PDFium's BGRA output with reverseByteOrder
+// stores straight RGBA channels, so pixels are returned as *image.NRGBA.
+func (e *Engine) renderTransparentPage(page uintptr, key render.Key) (*image.NRGBA, error) {
+	region := key.Region()
+	if region.Empty() {
+		return nil, nil
+	}
+	img := image.NewNRGBA(image.Rectangle{Max: region.Size()})
+	width, height := int32(region.Dx()), int32(region.Dy())
+	const bgra = 4
+	var pixels runtime.Pinner
+	pixels.Pin(&img.Pix[0])
+	defer pixels.Unpin()
+	bitmap := e.createBitmap(width, height, bgra, unsafe.Pointer(&img.Pix[0]), int32(img.Stride))
+	if bitmap == 0 {
+		return nil, fmt.Errorf("cannot allocate a PDF sprite bitmap")
+	}
+	defer e.destroyBitmap(bitmap)
+	if e.fillBitmap(bitmap, 0, 0, width, height, 0x00000000) == 0 {
+		return nil, fmt.Errorf("cannot clear a PDF sprite bitmap")
+	}
+	const annotations = 1
+	const reverseByteOrder = 0x10
+	x, y := -int32(region.Min.X), -int32(region.Min.Y)
+	fullWidth, fullHeight := int32(key.Size.X), int32(key.Size.Y)
+	e.renderBitmap(bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
+	return img, nil
+}
+
 func (e *Engine) Render(ctx context.Context, doc *Document, key render.Key, background bool) (pixels *image.RGBA, err error) {
 	if !acquireRenderSlot(ctx, background) {
 		return nil, ctx.Err()

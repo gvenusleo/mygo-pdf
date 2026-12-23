@@ -27,6 +27,18 @@ func (e *Editor) removePendingOverlay(page int, id AnnotationID) {
 	e.pendingOverlays = slices.DeleteFunc(e.pendingOverlays, func(p pendingOverlay) bool {
 		return p.page == page && p.annotID == id
 	})
+	if !e.hasPendingOverlayOnPage(page) {
+		delete(e.pendingTargetRev, page)
+	}
+}
+
+func (e *Editor) hasPendingOverlayOnPage(page int) bool {
+	for _, p := range e.pendingOverlays {
+		if p.page == page {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Editor) findPendingOverlay(page int, id AnnotationID) (pendingOverlay, bool) {
@@ -68,6 +80,7 @@ func (e *Editor) armPendingCreate(page int, id AnnotationID, spec AnnotationSpec
 			StrokeWidth: spec.StrokeWidth, FontSize: spec.FontSize, FontFamily: spec.FontFamily,
 			Contents: spec.Contents, Quads: slices.Clone(spec.Quads),
 			Strokes: cloneStrokes(spec.Strokes), LineStart: spec.LineStart, LineEnd: spec.LineEnd,
+			Editable: true,
 		},
 		targetRev: e.bumpPendingTargetRev(page),
 	})
@@ -103,70 +116,48 @@ func (e *Editor) syncPendingOverlays(page int) {
 		}
 		return true
 	})
+	if !e.hasPendingOverlayOnPage(page) {
+		delete(e.pendingTargetRev, page)
+	}
 	if removedDrag && !e.dragBaseNeeded(page, e.dragBase.annotID) {
 		e.dragBase = dragBaseFrame{}
 	}
 }
 
-func (e *Editor) requestDragBase(page int, annotID AnnotationID) {
+func (e *Editor) requestDragBase(page int, annotID AnnotationID, wantSprite bool) {
 	if e.v.document == 0 || annotID == "" {
 		return
 	}
 	e.nextReq++
 	reqID, docID, docCtx := e.nextReq, e.v.document, e.v.docContext
-
-	// In tile mode, re-render only the native-resolution tile(s) intersecting the
-	// moved annotation so surrounding tiles stay untouched with zero shift or blur.
-	if tileKeys := e.dragBaseTileKeys(page, annotID); len(tileKeys) > 0 {
-		tileSize := tileKeys[0].Size
-		e.dragBase = dragBaseFrame{doc: docID, page: page, annotID: annotID, reqID: reqID, tileSize: tileSize}
-		e.v.worker.submitEdit(&editJob{
-			ctx:      docCtx,
-			document: docID,
-			run: func(eng *engine, doc *document) {
-				if docCtx.Err() != nil || doc == nil || doc.ID != docID {
-					return
-				}
-				rendered := make(map[image.Rectangle]*image.RGBA, len(tileKeys))
-				for _, k := range tileKeys {
-					pixels, err := eng.RenderWithoutAnnotation(docCtx, doc, k, string(annotID))
-					if err != nil || pixels == nil {
-						return
-					}
-					rendered[k.Tile] = pixels
-				}
-				e.v.deliver(docCtx, func() bool {
-					if e.v.document != docID || e.dragBase.reqID != reqID {
-						return false
-					}
-					if !e.dragBaseNeeded(page, annotID) {
-						e.dragBase = dragBaseFrame{}
-						return false
-					}
-					tiles := make(map[image.Rectangle]*pageFrame, len(rendered))
-					for _, k := range tileKeys {
-						tiles[k.Tile] = &pageFrame{key: k, bitmap: ui.NewBitmap(rendered[k.Tile])}
-					}
-					e.dragBase.tiles = tiles
-					e.overlayRev++
-					e.v.repaintPageOverlay(page)
-					return true
-				})
-			},
-		})
+	fullSize := e.dragBaseFullSize(page)
+	if fullSize.X <= 0 || fullSize.Y <= 0 {
 		return
 	}
-
-	var key rasterKey
-	if cur := e.v.cache[page].frame; cur != nil {
-		key = cur.key
-		key.Tile = image.Rectangle{}
-	} else {
-		key = e.v.pageRasterKey(e.v.layout, page, render.FullPageResolution(e.v.scale))
+	origRect, region := e.dragBaseRegion(page, annotID, fullSize)
+	if region.Empty() {
+		return
 	}
-	key.Rotation = e.v.rotation
-
-	e.dragBase = dragBaseFrame{doc: docID, page: page, annotID: annotID, reqID: reqID}
+	rot := e.v.rotation
+	pageRev := e.v.pageRevision(page)
+	key := rasterKey{
+		Document: docID,
+		Page:     page,
+		Size:     fullSize,
+		Rotation: rot,
+		Tile:     region,
+	}
+	e.dragBase = dragBaseFrame{
+		doc:      docID,
+		page:     page,
+		pageRev:  pageRev,
+		annotID:  annotID,
+		reqID:    reqID,
+		rotation: rot,
+		origRect: origRect,
+		fullSize: fullSize,
+		region:   region,
+	}
 	e.v.worker.submitEdit(&editJob{
 		ctx:      docCtx,
 		document: docID,
@@ -174,19 +165,21 @@ func (e *Editor) requestDragBase(page int, annotID AnnotationID) {
 			if docCtx.Err() != nil || doc == nil || doc.ID != docID {
 				return
 			}
-			pixels, err := eng.RenderWithoutAnnotation(docCtx, doc, key, string(annotID))
-			if err != nil || pixels == nil {
-				return
-			}
+			layers, err := eng.RenderAnnotDragLayers(docCtx, doc, key, string(annotID), wantSprite)
 			e.v.deliver(docCtx, func() bool {
 				if e.v.document != docID || e.dragBase.reqID != reqID {
 					return false
 				}
-				if !e.dragBaseNeeded(page, annotID) {
+				if err != nil || layers.Under == nil || !e.dragBaseNeeded(page, annotID) {
 					e.dragBase = dragBaseFrame{}
-					return false
+					e.overlayRev++
+					e.v.repaintPageOverlay(page)
+					return true
 				}
-				e.dragBase.frame = &pageFrame{key: key, bitmap: ui.NewBitmap(pixels)}
+				e.dragBase.under = ui.NewBitmap(layers.Under)
+				if layers.Sprite != nil {
+					e.dragBase.sprite = ui.NewBitmap(layers.Sprite)
+				}
 				e.overlayRev++
 				e.v.repaintPageOverlay(page)
 				return true
@@ -195,32 +188,34 @@ func (e *Editor) requestDragBase(page int, annotID AnnotationID) {
 	})
 }
 
-func (e *Editor) dragBaseTileKeys(page int, annotID AnnotationID) []rasterKey {
-	keys := e.v.tileKeysForPage(page)
-	if len(keys) == 0 {
-		return nil
+func (e *Editor) dragBaseFullSize(page int) image.Point {
+	if tileKeys := e.v.tileKeysForPage(page); len(tileKeys) > 0 && tileKeys[0].Rotation == e.v.rotation {
+		return tileKeys[0].Size
 	}
+	if cur := e.v.cache[page].frame; cur != nil && cur.key.Rotation == e.v.rotation && cur.key.Size.X > 0 && cur.key.Size.Y > 0 {
+		return cur.key.Size
+	}
+	return e.v.pageRasterKey(e.v.layout, page, render.FullPageResolution(e.v.scale)).Size
+}
+
+func (e *Editor) dragBaseRegion(page int, annotID AnnotationID, fullSize image.Point) (PageRect, image.Rectangle) {
+	full := image.Rect(0, 0, fullSize.X, fullSize.Y)
 	a, ok := e.findCachedAnnot(annotID)
 	if !ok {
-		return slices.Clone(keys)
+		return PageRect{}, full
 	}
-	tileSize := keys[0].Size
-	bounds := ui.Rect{W: float32(tileSize.X), H: float32(tileSize.Y)}
-	vr := e.v.pageToViewRect(page, a.Rect, bounds)
-	pad := max(float32(16), a.StrokeWidth*4*float32(e.v.scale))
-	annotBox := image.Rect(
+	vr := e.v.pageToViewRect(page, a.Rect, ui.Rect{W: float32(fullSize.X), H: float32(fullSize.Y)})
+	pad := max(float32(12), a.StrokeWidth*4*float32(e.v.scale))
+	box := image.Rect(
 		int(math.Floor(float64(vr.X-pad))),
 		int(math.Floor(float64(vr.Y-pad))),
 		int(math.Ceil(float64(vr.X+vr.W+pad))),
 		int(math.Ceil(float64(vr.Y+vr.H+pad))),
-	)
-	var hit []rasterKey
-	for _, k := range keys {
-		if !k.Tile.Intersect(annotBox).Empty() {
-			hit = append(hit, k)
-		}
+	).Intersect(full)
+	if box.Empty() {
+		return a.Rect, full
 	}
-	return hit
+	return a.Rect, box
 }
 
 func (e *Editor) dragBaseNeeded(page int, annotID AnnotationID) bool {
@@ -230,12 +225,16 @@ func (e *Editor) dragBaseNeeded(page int, annotID AnnotationID) bool {
 	if _, ok := e.findPendingOverlay(page, annotID); ok {
 		return true
 	}
-	return e.inlineEdit.active && !e.inlineEdit.isNote && e.inlineEdit.page == page && e.inlineEdit.annotID == annotID
+	return e.hiddenAnnot != "" && e.hiddenAnnot == annotID
 }
 
 func (e *Editor) dragBaseForPage(doc uint64, page int) *dragBaseFrame {
 	e.syncPendingOverlays(page)
-	if !e.dragBase.ready() || e.dragBase.doc != doc || e.dragBase.page != page {
+	return e.dragBaseForPageSynced(doc, page)
+}
+
+func (e *Editor) dragBaseForPageSynced(doc uint64, page int) *dragBaseFrame {
+	if !e.dragBase.ready() || e.dragBase.doc != doc || e.dragBase.page != page || e.dragBase.rotation != e.v.rotation {
 		return nil
 	}
 	if !e.dragBaseNeeded(page, e.dragBase.annotID) {
@@ -245,24 +244,87 @@ func (e *Editor) dragBaseForPage(doc uint64, page int) *dragBaseFrame {
 	return &e.dragBase
 }
 
+func (e *Editor) hasActiveDragBase(page int, annotID AnnotationID, needSprite bool) bool {
+	if e.dragBase.doc != e.v.document || e.dragBase.page != page ||
+		e.dragBase.pageRev != e.v.pageRevision(page) ||
+		e.dragBase.annotID != annotID || e.dragBase.reqID == 0 ||
+		e.dragBase.rotation != e.v.rotation {
+		return false
+	}
+	if e.dragBase.ready() && needSprite && e.dragBase.sprite == nil {
+		return false
+	}
+	return true
+}
+
+func (e *Editor) dragBaseInFlight(page int, annotID AnnotationID) bool {
+	return e.dragBase.doc == e.v.document && e.dragBase.page == page &&
+		e.dragBase.annotID == annotID && e.dragBase.reqID != 0 && !e.dragBase.ready()
+}
+
+func (e *Editor) paintDragSprite(p *ui.Painter, page int, annotID AnnotationID, curRect PageRect, bounds ui.Rect) bool {
+	base := e.dragBaseForPageSynced(e.v.document, page)
+	if base == nil || base.sprite == nil || base.annotID != annotID {
+		return false
+	}
+	dst := regionDstRect(bounds, base.fullSize, base.region)
+	ox, oy := e.v.pageToViewPoint(page, PagePoint{X: base.origRect.X, Y: base.origRect.Y}, bounds)
+	nx, ny := e.v.pageToViewPoint(page, PagePoint{X: curRect.X, Y: curRect.Y}, bounds)
+	dst.X += nx - ox
+	dst.Y += ny - oy
+	p.Image(base.sprite, dst, ui.FillBox)
+	return true
+}
+
+func (e *Editor) paintDragSpriteScaled(p *ui.Painter, page int, annotID AnnotationID, curRect PageRect, bounds ui.Rect) bool {
+	base := e.dragBaseForPageSynced(e.v.document, page)
+	if base == nil || base.sprite == nil || base.annotID != annotID {
+		return false
+	}
+	origVR := e.v.pageToViewRect(page, base.origRect, bounds)
+	curVR := e.v.pageToViewRect(page, curRect, bounds)
+	if origVR.W <= 0 || origVR.H <= 0 || curVR.W <= 0 || curVR.H <= 0 {
+		return false
+	}
+	regionDst := regionDstRect(bounds, base.fullSize, base.region)
+	sx, sy := curVR.W/origVR.W, curVR.H/origVR.H
+	dst := ui.Rect{
+		X: curVR.X + (regionDst.X-origVR.X)*sx,
+		Y: curVR.Y + (regionDst.Y-origVR.Y)*sy,
+		W: regionDst.W * sx,
+		H: regionDst.H * sy,
+	}
+	p.Clip(curVR, 0, func() {
+		p.Image(base.sprite, dst, ui.FillBox)
+	})
+	return true
+}
+
 func (e *Editor) paintPageOverlay(p *ui.Painter, page int, bounds ui.Rect) {
 	e.syncPendingOverlays(page)
-	if e.inlineEdit.active && e.inlineEdit.isNote && e.inlineEdit.page == page && e.inlineEdit.annotID == "" {
-		e.paintNoteIcon(p, e.v.pageToViewRect(page, e.inlineEdit.rect, bounds), e.inlineEdit.color, e.pageScale(page, bounds))
-	}
 	for _, ov := range e.pendingOverlays {
 		if ov.page == page {
+			if e.hiddenAnnot != "" && ov.annotID == e.hiddenAnnot {
+				continue
+			}
+			if (ov.isMove || (ov.annot.Kind == AnnotationImage && ov.bitmap == nil)) && e.dragBaseInFlight(page, ov.annotID) {
+				continue
+			}
+			if ov.isMove && e.paintDragSprite(p, page, ov.annotID, ov.annot.Rect, bounds) {
+				continue
+			}
+			if !ov.isMove && ov.annot.Kind == AnnotationImage && ov.bitmap == nil &&
+				e.paintDragSpriteScaled(p, page, ov.annotID, ov.annot.Rect, bounds) {
+				continue
+			}
 			e.paintAnnotLivePreview(p, page, ov.annot, ov.bitmap, bounds)
 		}
 	}
 	if e.selected != "" {
 		if a, ok := e.findCachedAnnot(e.selected); ok && a.Page == page+1 {
 			e.paintSelectedOverlay(p, page, a, bounds)
-		}
-	}
-	if e.hoverNote != "" && e.hoverNotePage == page && !e.inlineEdit.active && !e.drag.active {
-		if a, ok := e.findCachedAnnot(e.hoverNote); ok && a.Page == page+1 && a.Kind == AnnotationNote && a.Contents != "" {
-			e.paintNoteHoverCard(p, page, a, bounds)
+		} else if ov, ok := e.findPendingOverlay(page, e.selected); ok {
+			e.paintSelectedOverlay(p, page, ov.annot, bounds)
 		}
 	}
 	if e.cropBox.active && e.cropBox.page == page && (!e.drag.active || !isCropDrag(e.drag.mode)) {
@@ -284,12 +346,19 @@ func (e *Editor) paintPageOverlay(p *ui.Painter, page int, bounds ui.Rect) {
 }
 
 func (e *Editor) paintSelectedOverlay(p *ui.Painter, page int, a Annotation, bounds ui.Rect) {
-	live, shown := e.liveSelectedAnnotation(page, a)
-	if _, pending := e.findPendingOverlay(page, a.ID); live && !pending {
-		e.paintAnnotLivePreview(p, page, shown, nil, bounds)
-	}
-	if e.inlineEdit.active && !e.inlineEdit.isNote && e.inlineEdit.annotID == a.ID {
+	if e.hiddenAnnot != "" && e.hiddenAnnot == a.ID {
 		return
+	}
+	live, shown := e.liveSelectedAnnotation(page, a)
+	if _, pending := e.findPendingOverlay(page, a.ID); live && !pending && !e.dragBaseInFlight(page, a.ID) {
+		isMove := e.drag.active && e.drag.mode == dragMoveAnnot && e.drag.annotID == a.ID
+		if isMove && e.paintDragSprite(p, page, a.ID, shown.Rect, bounds) {
+			// Painted exact PDFium drag sprite.
+		} else if !isMove && shown.Kind == AnnotationImage && e.paintDragSpriteScaled(p, page, a.ID, shown.Rect, bounds) {
+			// Painted scaled PDFium image sprite.
+		} else {
+			e.paintAnnotLivePreview(p, page, shown, nil, bounds)
+		}
 	}
 	if isLineKind(shown.Kind) {
 		e.paintArrowHandles(p, page, shown.LineStart, shown.LineEnd, bounds)
@@ -396,26 +465,42 @@ func (e *Editor) paintMarkupLivePreview(p *ui.Painter, page int, a Annotation, s
 		}
 	}
 	sc := rgbaToStyleColor(c)
-	lw := max(float32(0.75), scale)
+	lw := scale
 	for _, q := range a.Quads {
 		switch a.Kind {
 		case AnnotationHighlight:
 			vr := e.v.pageToViewRect(page, quadBounds(q), bounds)
 			p.Fill(vr, sc, 0)
 		case AnnotationUnderline:
-			// Transform bottom quad edge through pageToViewPoint so underline follows
-			// text orientation cleanly across all 4 viewer rotations (0/90/180/270).
-			x0, y0 := e.v.pageToViewPoint(page, q[2], bounds)
-			x1, y1 := e.v.pageToViewPoint(page, q[3], bounds)
-			p.StrokePolyline([][2]float32{{x0, y0}, {x1, y1}}, lw, sc)
+			// PDFium's built-in Underline AP draws a 1pt stroke inset 1pt upward from
+			// the quad's bottom edge (q[2]..q[3] toward q[0]..q[1]).
+			p0 := insetAlongQuad(q[2], q[0], 1)
+			p1 := insetAlongQuad(q[3], q[1], 1)
+			x0, y0 := e.v.pageToViewPoint(page, p0, bounds)
+			x1, y1 := e.v.pageToViewPoint(page, p1, bounds)
+			var path ui.Path
+			path.Cap(ui.ButtCap).MoveTo(x0, y0).LineTo(x1, y1)
+			p.StrokePath(&path, lw, sc)
 		case AnnotationStrikeout:
 			m0 := PagePoint{X: (q[0].X + q[2].X) / 2, Y: (q[0].Y + q[2].Y) / 2}
 			m1 := PagePoint{X: (q[1].X + q[3].X) / 2, Y: (q[1].Y + q[3].Y) / 2}
 			x0, y0 := e.v.pageToViewPoint(page, m0, bounds)
 			x1, y1 := e.v.pageToViewPoint(page, m1, bounds)
-			p.StrokePolyline([][2]float32{{x0, y0}, {x1, y1}}, lw, sc)
+			var path ui.Path
+			path.Cap(ui.ButtCap).MoveTo(x0, y0).LineTo(x1, y1)
+			p.StrokePath(&path, lw, sc)
 		}
 	}
+}
+
+func insetAlongQuad(from, toward PagePoint, dist float32) PagePoint {
+	dx, dy := toward.X-from.X, toward.Y-from.Y
+	length := float32(math.Hypot(float64(dx), float64(dy)))
+	if length <= 1e-3 {
+		return from
+	}
+	step := min(dist, length/2)
+	return PagePoint{X: from.X + dx*(step/length), Y: from.Y + dy*(step/length)}
 }
 
 // paintRectVector mirrors PDFium's applyRectStampAppearance geometry (inset by
@@ -479,7 +564,7 @@ func paintEllipseVector(p *ui.Painter, vr ui.Rect, strokeColor, fillColor RGBA, 
 }
 
 func paintLineVector(p *ui.Painter, x0, y0, x1, y1, strokeWidth, scale float32, color s.Color) {
-	lw := max(float32(1.5), strokeWidth)
+	lw := max(float32(1), strokeWidth)
 	var path ui.Path
 	path.Cap(ui.RoundCap).Join(ui.RoundJoin).MoveTo(x0, y0).LineTo(x1, y1)
 	p.StrokePath(&path, lw*scale, color)
@@ -502,13 +587,42 @@ func (e *Editor) paintRotatedRect(p *ui.Painter, vr ui.Rect, fn func(local ui.Re
 }
 
 func (e *Editor) paintNoteIcon(p *ui.Painter, vr ui.Rect, color RGBA, scale float32) {
+	if color.A == 0 {
+		color = RGBA{R: 255, G: 204, B: 0, A: 255}
+	}
 	e.paintRotatedRect(p, vr, func(r ui.Rect) {
-		p.Fill(r, rgbaToStyleColor(color), 4)
-		p.Border(r, s.Palette.Border, max(1, scale), 4)
-		for i := range 3 {
-			ly := r.Y + r.H*0.28 + float32(i)*(r.H*0.2)
-			p.Fill(ui.Rect{X: r.X + r.W*0.2, Y: ly, W: r.W * 0.6, H: max(1, scale)}, s.Palette.TextMuted, 0)
+		lw := max(float32(0.5)*scale, min(r.W, r.H)/20)
+		pt := func(u, t float32) (float32, float32) {
+			return r.X + u*r.W, r.Y + t*r.H
 		}
+		var bubble ui.Path
+		bubble.Cap(ui.ButtCap).Join(ui.MiterJoin)
+		x0, y0 := pt(0.025, 0.775)
+		bubble.MoveTo(x0, y0)
+		for _, v := range [][2]float32{
+			{0.025, 0.025},
+			{0.975, 0.025},
+			{0.975, 0.775},
+			{0.425, 0.775},
+			{0.325, 0.975},
+			{0.225, 0.775},
+		} {
+			px, py := pt(v[0], v[1])
+			bubble.LineTo(px, py)
+		}
+		bubble.Close()
+		black := s.RGB(0, 0, 0)
+		p.FillPath(&bubble, rgbaToStyleColor(color))
+		p.StrokePath(&bubble, lw, black)
+
+		var lines ui.Path
+		lines.Cap(ui.ButtCap)
+		for _, ty := range [3]float32{0.2125, 0.40, 0.5875} {
+			lx0, ly0 := pt(0.125, ty)
+			lx1, ly1 := pt(0.875, ty)
+			lines.MoveTo(lx0, ly0).LineTo(lx1, ly1)
+		}
+		p.StrokePath(&lines, lw, black)
 	})
 }
 
@@ -526,8 +640,12 @@ func (e *Editor) paintTextBoxPreview(p *ui.Painter, vr ui.Rect, a Annotation, sc
 		}
 		fontPx := max(float32(4), fs*scale)
 		pad := 4 * scale
+		textStyle := s.Of(s.FontSize(fontPx), s.LineHeight(1.25))
+		if a.FontFamily != "" {
+			textStyle = s.Of(s.Font(a.FontFamily), s.FontSize(fontPx), s.LineHeight(1.25))
+		}
 		p.Clip(r, 0, func() {
-			layout := p.ShapeText(a.Contents, s.FontSize(fontPx), max(float32(20), r.W-2*pad))
+			layout := p.ShapeText(a.Contents, textStyle, max(float32(4), r.W-2*pad))
 			p.Text(layout, r.X+pad, r.Y+pad, textColor)
 		})
 	})
@@ -540,7 +658,7 @@ func (e *Editor) paintInkStrokes(p *ui.Painter, page int, strokes [][]PagePoint,
 			continue
 		}
 		var path ui.Path
-		path.Cap(ui.ButtCap).Join(ui.RoundJoin)
+		path.Cap(ui.ButtCap).Join(ui.MiterJoin)
 		x0, y0 := e.v.pageToViewPoint(page, st[0], bounds)
 		path.MoveTo(x0, y0)
 		for _, pt := range st[1:] {
@@ -581,20 +699,6 @@ func paintHandleCircles(p *ui.Painter, e *Editor, page int, points []PagePoint, 
 	}
 }
 
-func (e *Editor) paintNoteHoverCard(p *ui.Painter, page int, a Annotation, bounds ui.Rect) {
-	anchor := e.v.pageToViewRect(page, a.Rect, bounds)
-	const pad, maxW, maxH = float32(8), float32(200), float32(72)
-	layout := p.ShapeText(a.Contents, s.FontSize(12), maxW-2*pad)
-	cardW := min(maxW, max(float32(80), layout.Width+2*pad))
-	cardH := min(maxH, max(float32(28), layout.Height+2*pad))
-	card := placeAdjacentPopover(anchor, bounds, cardW, cardH)
-	p.Fill(card, s.Palette.Surface, 6)
-	p.Border(card, s.Palette.Border, 1, 6)
-	p.Clip(ui.Rect{X: card.X + pad, Y: card.Y + pad, W: card.W - 2*pad, H: card.H - 2*pad}, 0, func() {
-		p.Text(layout, card.X+pad, card.Y+pad, s.Palette.Text)
-	})
-}
-
 func (e *Editor) paintArrowHandles(p *ui.Painter, page int, start, end PagePoint, bounds ui.Rect) {
 	pts := [2]PagePoint{start, end}
 	paintHandleCircles(p, e, page, pts[:], 4.5, bounds)
@@ -617,9 +721,6 @@ func (e *Editor) paintShapePreview(p *ui.Painter, page int, bounds ui.Rect) {
 		paintRectVector(p, vr, color, e.style.FillColor, e.style.HasFill, e.style.StrokeWidth, scale)
 	case ToolTextBox:
 		vr := e.v.pageToViewRect(page, e.drag.preview, bounds)
-		if e.style.HasFill && e.style.FillColor.A > 0 {
-			p.Fill(vr, rgbaToStyleColor(e.style.FillColor), 0)
-		}
 		p.StrokeDashed(vr, s.Palette.Accent, 0, 1.5)
 	case ToolCircle:
 		vr := e.v.pageToViewRect(page, e.drag.preview, bounds)
@@ -649,7 +750,7 @@ func (e *Editor) paintImageDragPreview(p *ui.Painter, page int, bounds ui.Rect) 
 }
 
 func paintArrowVector(p *ui.Painter, x0, y0, x1, y1, strokeWidth, scale float32, color s.Color) {
-	lw := max(float32(1.5), strokeWidth)
+	lw := max(float32(1), strokeWidth)
 	w := lw * scale
 	var path ui.Path
 	path.Cap(ui.RoundCap).Join(ui.RoundJoin).MoveTo(x0, y0).LineTo(x1, y1)

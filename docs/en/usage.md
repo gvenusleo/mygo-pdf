@@ -71,7 +71,9 @@ The viewer draws the scrollable PDF and handles selection, links, the context me
 | Bookmarks | `ReadOutline` returns an `OutlineResult` on the UI thread. Render its `Entries` in the host and pass the selected entry back to `GoToOutline`. |
 | Metadata | `ReadMetadata` reads standard `/Info` dictionary fields (`Title`, `Author`, `Subject`, `Keywords`, `Creator`, `Producer`, dates) and delivers `DocumentMetadata` on the UI thread. |
 | Search | `Find` navigates to the next or previous match. Read `State.Find` for progress and results, and call `ClearFind` to clear the highlight. |
-| External actions | Use `Options.OnLink` for validated external URLs. Use `Options.OpenExternal` and `Options.CanOpenExternal` to offer opening the original file. |
+| Selection & menu | `CopySelection` copies the active text selection. Set `Options.ContextMenu` to replace or suppress the built-in read-only right-click menu. |
+| Host overlays | Set `Options.Overlay` to mount host-owned UI over the scrollable canvas (empty areas pass pointer events through). Map page coordinates and scale reactively with `Viewer.PageRectToOverlay`. |
+| External actions | Use `Options.OnLink` for validated external URLs. Use `Options.OpenExternal` and `Options.CanOpenExternal` for the default menu's open-file item. |
 
 Set `Options.MinZoom` and `Options.MaxZoom` when creating the viewer. Each bound is relative to the current fit scale. The bounds must be between 2^-24 and 8, and the range must contain `1`. A zero field uses that bound's default (`0.5` or `4`). The limits apply to gestures, commands and PDF destinations. Read `State.MinZoom` and `State.MaxZoom` to disable host zoom controls at the limits.
 
@@ -83,7 +85,7 @@ Set `Options.Editable: true` when creating the viewer, then obtain the UI-thread
 
 | Capability | Editor API |
 | --- | --- |
-| Interactive tools and style | `SetTool` (`ToolSelect`, `ToolHighlight`, `ToolUnderline`, `ToolStrikeout`, `ToolNote`, `ToolInk`, `ToolLine`, `ToolRect`, `ToolCircle`, `ToolArrow`, `ToolTextBox`, `ToolImage`, `ToolCrop`), `SetPendingImage`, `ToolStyle`, `SetToolStyle` (non-zero `Color.A` is applied verbatim), `SelectAnnotation`, `SelectedAnnotation`, `DuplicateSelected`, `EditingText`, `DeleteSelected` |
+| Interactive tools and style | `SetTool` (`ToolSelect`, `ToolHighlight`, `ToolUnderline`, `ToolStrikeout`, `ToolNote`, `ToolInk`, `ToolLine`, `ToolRect`, `ToolCircle`, `ToolArrow`, `ToolTextBox`, `ToolImage`, `ToolCrop`), `SetPendingImage`, `ToolStyle`, `SetToolStyle` (non-zero `Color.A` is applied verbatim), `SelectAnnotation`, `SelectedAnnotation`, `DuplicateSelected`, `SetHiddenAnnotation`, `EditingText` (AcroForm text focus), `DeleteSelected`, plus `Options.OnEditAnnotation` for host-owned text/note editing UI |
 | Annotations | `ReadAnnotations`, `HighlightSelection`, `AddAnnotation`, `UpdateAnnotation`, `DeleteAnnotation` |
 | Page operations | `RotatePages`, `CropPage`, `ApplyCrop`, `ResetCrop`, `InsertBlankPage`, `DeletePages`, `MovePages`, `ImportPages`, `FlattenPage` |
 | Content insertion | `InsertText` (set `Options.FontResolver` to return standalone `.ttf` bytes—not `.ttc` collections or CFF `.otf`—invoked on the worker thread), `InsertImage` (accepts `image.Image` or PNG/JPEG bytes, preserving transparency and raw JPEG data) |

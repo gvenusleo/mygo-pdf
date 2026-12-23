@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 // Fit controls the base scale before applying the user's zoom multiplier.
@@ -87,7 +88,23 @@ type Options struct {
 	FontResolver func(family, sample string) ([]byte, error)
 	// OnLink receives validated http, https and mailto URLs on the UI thread.
 	OnLink func(string)
-	// OpenExternal adds a menu item that lets the host open the current file.
+	// OnEditAnnotation is called on the UI thread when the user requests to create
+	// or edit a text or note annotation interactively (via ToolTextBox, ToolNote,
+	// double-clicking a text/note annotation, or pressing Enter while selected).
+	// The host owns all text-entry UI (font, size, color, styling, commit/cancel).
+	OnEditAnnotation func(EditRequest)
+	// Overlay optionally builds host-owned UI mounted over the scrollable page
+	// canvas (for example, an in-place text editor or anchored note popover).
+	// Empty areas pass pointer events through to the PDF pages underneath; use
+	// [Viewer.PageRectToOverlay] with absolute positioning to align elements to
+	// page coordinates.
+	Overlay func()
+	// ContextMenu optionally replaces the viewer's built-in right-click menu.
+	// When nil, the viewer displays its default read-only menu. Pass a no-op
+	// function to suppress the right-click menu.
+	ContextMenu func(m *ui.Menu)
+	// OpenExternal adds a menu item that lets the host open the current file
+	// in the default context menu (ignored when ContextMenu is set).
 	OpenExternal func()
 	// CanOpenExternal optionally decides whether the current document offers OpenExternal.
 	CanOpenExternal func() bool
@@ -97,8 +114,6 @@ type Options struct {
 // Labels contains optional overrides for English viewer labels.
 type Labels struct {
 	Document, Page, Copy, ZoomIn, ZoomOut, FitWidth, FitPage, OpenExternal string
-	Highlight, Underline, Strikeout, DeleteAnnotation                      string
-	TextPlaceholder, NotePlaceholder, TextAnnotation, NoteAnnotation       string
 }
 
 // ChineseLabels returns Simplified Chinese viewer labels. Page is a format string.
@@ -106,9 +121,6 @@ func ChineseLabels() Labels {
 	return Labels{
 		Document: "PDF 页面", Page: "第 %d 页", Copy: "复制", ZoomIn: "放大", ZoomOut: "缩小",
 		FitWidth: "适应宽度", FitPage: "适应页面", OpenExternal: "在默认应用中打开",
-		Highlight: "高亮", Underline: "下划线", Strikeout: "删除线", DeleteAnnotation: "删除批注",
-		TextPlaceholder: "输入文字…", NotePlaceholder: "输入批注…",
-		TextAnnotation: "文本批注", NoteAnnotation: "便签批注",
 	}
 }
 
@@ -308,6 +320,46 @@ func (v *Viewer) notify() {
 			v.subscribers[id](s)
 		}
 	})
+}
+
+// CopySelection copies the current text selection to the system clipboard.
+// It does nothing when no text is selected or the viewer is not mounted.
+func (v *Viewer) CopySelection() {
+	if v == nil || v.closed || !v.hasSelection || v.ctx == nil {
+		return
+	}
+	v.copySelection(v.ctx)
+}
+
+// PageRectToOverlay maps a 1-based page's [PageRect] into the coordinate space
+// of [Options.Overlay] (scroll-content DIPs) and returns the current DIP-per-point
+// scale factor. Calling it inside a reactive MyGo attribute subscribes to layout
+// changes (zoom, rotation, window resize, and page edits).
+func (v *Viewer) PageRectToOverlay(page int, r PageRect) (rect ui.Rect, scale float32, ok bool) {
+	if v == nil || v.closed {
+		return ui.Rect{}, 0, false
+	}
+	v.ensureViewState()
+	_ = v.layoutRev.Get()
+	idx := page - 1
+	if v.document == 0 || idx < 0 || idx >= len(v.pages) {
+		return ui.Rect{}, 0, false
+	}
+	pb := v.layout.page(idx)
+	if pb.W <= 0 || pb.H <= 0 {
+		return ui.Rect{}, 0, false
+	}
+	vr := v.pageToViewRect(idx, r, pb)
+	sz := v.layout.Geometry.Size(idx)
+	sc := float32(1)
+	if sz.Width > 0 && sz.Height > 0 {
+		if v.rotation&1 == 0 {
+			sc = pb.W / sz.Width
+		} else {
+			sc = pb.W / sz.Height
+		}
+	}
+	return vr, sc, true
 }
 
 // GoToPage selects a one-based page and scrolls toward its top as far as the layout permits.

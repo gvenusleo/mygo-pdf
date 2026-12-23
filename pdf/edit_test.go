@@ -258,16 +258,26 @@ func TestEditUIInteractiveGestures(t *testing.T) {
 		t.Fatalf("expected 1 ink annotation after drag, got %+v", ed.annots[0])
 	}
 
-	// 2. Place a sticky note via click (opens inline note editor) and commit text.
+	// 2. Place a sticky note via click (creates and selects the note, then notifies OnEditAnnotation).
+	var noteReq EditRequest
+	noteNotified := false
+	v.options.OnEditAnnotation = func(req EditRequest) {
+		noteNotified = true
+		noteReq = req
+	}
 	ed.SetTool(ToolNote)
 	view.ClickAt(ui.Point{X: pageRect.X + 200, Y: pageRect.Y + 80})
 	view.Frame()
-	if !ed.inlineEdit.active || !ed.inlineEdit.isNote {
-		t.Fatalf("ToolNote click did not open inline note editor")
+	if !noteNotified || noteReq.Kind != AnnotationNote || noteReq.Annotation == nil || noteReq.Page != 1 {
+		t.Fatalf("ToolNote click did not notify OnEditAnnotation cleanly: notified=%v req=%+v", noteNotified, noteReq)
 	}
-	ed.inlineEdit.signal.Set("Sticky comment")
-	ed.commitInlineText()
 	await(t, updates, view, func() bool { return v.State().Edit.Revision == 2 })
+	if sel, ok := ed.SelectedAnnotation(); !ok || sel.Kind != AnnotationNote {
+		t.Fatalf("ToolNote click did not create and select a note: ok=%v sel=%+v", ok, sel)
+	}
+	if v.State().Edit.Tool != ToolSelect {
+		t.Fatalf("ToolNote click should return to ToolSelect, got %v", v.State().Edit.Tool)
+	}
 
 	// 3. Draw a rectangle, switch to Select, click & delete via Backspace, then undo via Cmd+Z.
 	ed.SetTool(ToolRect)

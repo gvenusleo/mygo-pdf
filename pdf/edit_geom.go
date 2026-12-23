@@ -355,13 +355,24 @@ func rectFromPoints(a, b PagePoint) PageRect {
 	return PageRect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
-func snapShapePoint(tool Tool, start, pt PagePoint) PagePoint {
+func snapShapePoint(tool Tool, start, pt PagePoint, limit pageSize) PagePoint {
 	switch tool {
 	case ToolArrow, ToolLine:
-		return snapArrowAngle(start, pt)
+		return snapArrowAngle(start, pt, limit)
 	case ToolRect, ToolCircle:
 		dx, dy := float64(pt.X-start.X), float64(pt.Y-start.Y)
 		side := max(math.Abs(dx), math.Abs(dy))
+		if limit.Width > 0 && limit.Height > 0 {
+			maxX := float64(start.X)
+			if dx >= 0 {
+				maxX = float64(limit.Width - start.X)
+			}
+			maxY := float64(start.Y)
+			if dy >= 0 {
+				maxY = float64(limit.Height - start.Y)
+			}
+			side = min(side, max(0, min(maxX, maxY)))
+		}
 		return PagePoint{
 			X: start.X + float32(math.Copysign(side, dx)),
 			Y: start.Y + float32(math.Copysign(side, dy)),
@@ -371,7 +382,7 @@ func snapShapePoint(tool Tool, start, pt PagePoint) PagePoint {
 	}
 }
 
-func snapArrowAngle(origin, pt PagePoint) PagePoint {
+func snapArrowAngle(origin, pt PagePoint, limit pageSize) PagePoint {
 	dx, dy := float64(pt.X-origin.X), float64(pt.Y-origin.Y)
 	length := math.Hypot(dx, dy)
 	if length < 1e-3 {
@@ -379,9 +390,22 @@ func snapArrowAngle(origin, pt PagePoint) PagePoint {
 	}
 	const step = math.Pi / 4
 	angle := math.Round(math.Atan2(dy, dx)/step) * step
+	ux, uy := math.Cos(angle), math.Sin(angle)
+	if limit.Width > 0 && limit.Height > 0 {
+		if ux > 1e-6 {
+			length = min(length, max(0, float64(limit.Width-origin.X)/ux))
+		} else if ux < -1e-6 {
+			length = min(length, max(0, float64(origin.X)/(-ux)))
+		}
+		if uy > 1e-6 {
+			length = min(length, max(0, float64(limit.Height-origin.Y)/uy))
+		} else if uy < -1e-6 {
+			length = min(length, max(0, float64(origin.Y)/(-uy)))
+		}
+	}
 	return PagePoint{
-		X: origin.X + float32(length*math.Cos(angle)),
-		Y: origin.Y + float32(length*math.Sin(angle)),
+		X: origin.X + float32(length*ux),
+		Y: origin.Y + float32(length*uy),
 	}
 }
 
