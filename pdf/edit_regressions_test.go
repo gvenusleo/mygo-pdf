@@ -449,16 +449,17 @@ func TestEditMoveAnnotLivePreviewAndPendingHandoff(t *testing.T) {
 		}
 		prevRev := v.State().Edit.Revision
 		ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: sx + 40, Y: sy + 20, Window: ui.Point{X: sx + 40, Y: sy + 20}, Button: 0})
-		if !ed.pendingOverlay.active {
+		ov, ok := ed.findPendingOverlay(0, a.ID)
+		if !ok {
 			t.Fatalf("annot %d pendingOverlay not armed on release", i)
 		}
 		view.Frame()
 		await(t, updates, view, func() bool {
 			return v.State().Edit.Revision == prevRev+1 &&
-				v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= ed.pendingOverlay.targetRev
+				v.cache[0].frame != nil && v.cache[0].frame.key.Revision >= ov.targetRev
 		})
 		view.Frame()
-		if ed.pendingOverlay.active || ed.dragBaseForPage(v.document, 0) != nil {
+		if len(ed.pendingOverlays) > 0 || ed.dragBaseForPage(v.document, 0) != nil {
 			t.Fatalf("annot %d pendingOverlay/dragBase did not clear after updated raster arrived", i)
 		}
 	}
@@ -475,7 +476,7 @@ func TestEditClickJitterDoesNotMoveOrDirty(t *testing.T) {
 	await(t, updates, view, func() bool {
 		return v.State().Edit.Revision == 1 && len(ed.annots[0]) == 1 && v.metadata[0].data != nil
 	})
-	ed.MarkSaved()
+	ed.MarkSaved(0)
 	await(t, updates, view, func() bool { return !v.State().Edit.Dirty })
 
 	ed.SetTool(ToolSelect)
@@ -504,7 +505,7 @@ func TestEditArrowEndpointHandlesShiftSnapAndHitPrecision(t *testing.T) {
 	ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerPress, X: 40, Y: 160, Window: ui.Point{X: 40, Y: 160}, Button: 0})
 	ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerMove, X: 180, Y: 170, Window: ui.Point{X: 180, Y: 170}, Mods: ui.Shift, Button: 0})
 	ed.onPagePointer(0, ui.PointerEvent{Kind: ui.PointerRelease, X: 180, Y: 170, Window: ui.Point{X: 180, Y: 170}, Mods: ui.Shift, Button: 0})
-	if !ed.pendingOverlay.active {
+	if len(ed.pendingOverlays) == 0 {
 		t.Fatal("newly drawn arrow did not arm creation linger overlay")
 	}
 	await(t, updates, view, func() bool {

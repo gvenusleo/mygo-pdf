@@ -21,13 +21,15 @@ type historySnapshot struct {
 
 // editOutcome describes what changed after an edit, undo, or redo executed on the worker.
 type editOutcome struct {
-	dirtyPages   []int
-	annots       map[int][]Annotation
-	formFields   map[int][]FormField
-	pages        []pageSize // non-nil when page count or dimensions changed
-	oldToNew     []int      // non-nil when pages were inserted, deleted, or reordered
-	selected     *AnnotationID
-	clearOverlay bool
+	dirtyPages     []int
+	annots         map[int][]Annotation
+	formFields     map[int][]FormField
+	pages          []pageSize // non-nil when page count or dimensions changed
+	oldToNew       []int      // non-nil when pages were inserted, deleted, or reordered
+	selected       *AnnotationID
+	clearOverlay   bool
+	invalidateText bool
+	noOp           bool
 }
 
 // editHistory maintains a bounded undo/redo stack and clean/dirty tracking.
@@ -38,9 +40,11 @@ type editHistory struct {
 	undoStack  []historyOp
 	redoStack  []historyOp
 	nextSeq    uint64
+	baseSeq    uint64
 	currentSeq uint64
 	savedSeq   uint64
 	savedValid bool
+	saveSeqs   map[uint64]uint64
 }
 
 func newEditHistory(limit int) editHistory {
@@ -61,9 +65,11 @@ func (h *editHistory) reset() []uint64 {
 	h.undoStack = nil
 	h.redoStack = nil
 	h.nextSeq = 0
+	h.baseSeq = 0
 	h.currentSeq = 0
 	h.savedSeq = 0
 	h.savedValid = true
+	clear(h.saveSeqs)
 	return dropped
 }
 
@@ -85,11 +91,13 @@ func (h *editHistory) push(op historyOp) (droppedStash []uint64) {
 	if len(h.undoStack) > h.limit {
 		evicted := h.undoStack[0]
 		h.undoStack = h.undoStack[1:]
-		// Once the oldest edit is evicted, returning to savedSeq == 0 or the evicted
-		// revision via undo is no longer possible, so mark saved state unreachable.
-		if h.savedValid && (evicted.seq == h.savedSeq || h.savedSeq == 0) {
+		// Evicting the oldest step advances baseSeq to evicted.seq. States strictly
+		// prior to evicted.seq (such as the previous baseSeq) are no longer reachable
+		// via undo, whereas evicted.seq itself remains reachable by undoing all steps.
+		if h.savedValid && h.savedSeq < evicted.seq {
 			h.savedValid = false
 		}
+		h.baseSeq = evicted.seq
 		droppedStash = append(droppedStash, evicted.stashIDs...)
 	}
 	return droppedStash
@@ -110,7 +118,7 @@ func (h *editHistory) commitUndo() {
 	h.undoStack = h.undoStack[:len(h.undoStack)-1]
 	h.redoStack = append(h.redoStack, op)
 	if len(h.undoStack) == 0 {
-		h.currentSeq = 0
+		h.currentSeq = h.baseSeq
 	} else {
 		h.currentSeq = h.undoStack[len(h.undoStack)-1].seq
 	}
@@ -133,17 +141,56 @@ func (h *editHistory) commitRedo() {
 	h.currentSeq = op.seq
 }
 
-func (h *editHistory) popUndo() (historyOp, bool) {
-	op, ok := h.peekUndo()
-	if ok {
-		h.commitUndo()
+// recordSave snapshots currentSeq for saveID when Save finishes serializing so
+// MarkSaved(saveID) marks that exact revision rather than newer concurrent edits.
+func (h *editHistory) recordSave(saveID uint64) {
+	if saveID == 0 {
+		return
 	}
-	return op, ok
+	if h.saveSeqs == nil {
+		h.saveSeqs = make(map[uint64]uint64)
+	}
+	// Keep the token map bounded to recent saves.
+	if len(h.saveSeqs) > 64 {
+		clear(h.saveSeqs)
+	}
+	h.saveSeqs[saveID] = h.currentSeq
 }
 
-func (h *editHistory) markSaved() {
-	h.savedSeq = h.currentSeq
-	h.savedValid = true
+func (h *editHistory) markSaved(saveID uint64) {
+	if saveID == 0 {
+		h.savedSeq = h.currentSeq
+		h.savedValid = true
+		return
+	}
+	seq, ok := h.saveSeqs[saveID]
+	delete(h.saveSeqs, saveID)
+	if !ok {
+		return
+	}
+	h.savedSeq = seq
+	// The saved sequence is reachable if it is >= baseSeq and still on the active branch.
+	h.savedValid = h.seqReachable(seq)
+}
+
+func (h *editHistory) seqReachable(seq uint64) bool {
+	if seq == h.currentSeq || seq == h.baseSeq {
+		return true
+	}
+	if seq < h.baseSeq {
+		return false
+	}
+	for _, op := range h.undoStack {
+		if op.seq == seq {
+			return true
+		}
+	}
+	for _, op := range h.redoStack {
+		if op.seq == seq {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *editHistory) dirty() bool {

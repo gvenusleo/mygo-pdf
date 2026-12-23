@@ -56,7 +56,10 @@ func (v *Viewer) tileDistanceFromZoomAnchor(key rasterKey) float64 {
 }
 
 func (v *Viewer) tileDistance(key rasterKey) int {
-	if key.Document != v.document || key.Revision != v.pageRevision(key.Page) || key.Rotation != v.rotation || key.Page >= len(v.pages) {
+	if key.Document != v.document || key.Rotation != v.rotation || key.Page >= len(v.pages) {
+		return math.MaxInt
+	}
+	if key.Revision != v.pageRevision(key.Page) && !slices.Contains(v.tilePreviews[key.Page], key) {
 		return math.MaxInt
 	}
 	page := v.layout.page(key.Page)

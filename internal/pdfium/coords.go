@@ -119,15 +119,27 @@ func normalizeBox(l, b, r, t float32) (float32, float32, float32, float32) {
 }
 
 // pageTransform reads the page's visible box and intrinsic rotation under mu.
+// FPDF_GetPageBoundingBox resolves inherited /MediaBox and /CropBox from parent
+// /Pages tree nodes, unlike FPDFPage_GetMediaBox/GetCropBox which only inspect
+// direct page dictionaries.
 func (e *Engine) pageTransform(doc *Document, page uintptr, index int) PageTransform {
-	var ml, mb, mr, mt float32
-	hasMedia := e.getMediaBox != nil && e.getMediaBox(page, &ml, &mb, &mr, &mt) != 0
-	var cl, cb, cr, ct float32
-	hasCrop := e.getCropBox != nil && e.getCropBox(page, &cl, &cb, &cr, &ct) != 0
 	rot := 0
 	if e.pageRotation != nil {
 		rot = int(e.pageRotation(page)) & 3
 	}
+	if e.pageBounds != nil {
+		var bbox pdfRect
+		if e.pageBounds(page, &bbox) != 0 {
+			l, b, r, top := normalizeBox(bbox.left, bbox.bottom, bbox.right, bbox.top)
+			if r-l >= 0.01 && top-b >= 0.01 {
+				return NewPageTransform(l, b, r, top, rot)
+			}
+		}
+	}
+	var ml, mb, mr, mt float32
+	hasMedia := e.getMediaBox != nil && e.getMediaBox(page, &ml, &mb, &mr, &mt) != 0
+	var cl, cb, cr, ct float32
+	hasCrop := e.getCropBox != nil && e.getCropBox(page, &cl, &cb, &cr, &ct) != 0
 	if hasMedia {
 		ml, mb, mr, mt = normalizeBox(ml, mb, mr, mt)
 	}
@@ -147,12 +159,38 @@ func (e *Engine) pageTransform(doc *Document, page uintptr, index int) PageTrans
 	if hasMedia {
 		return NewPageTransform(ml, mb, mr, mt, rot)
 	}
-	size := render.PageSize{}
+	var size render.PageSize
 	if index >= 0 && index < len(doc.Pages) {
 		size = doc.Pages[index]
+	}
+	if (size.Width <= 0 || size.Height <= 0) && index >= 0 {
+		if read, err := e.readSize(doc, index); err == nil {
+			size = read
+		}
 	}
 	if rot%2 != 0 {
 		size.Width, size.Height = size.Height, size.Width
 	}
 	return NewPageTransform(0, 0, size.Width, size.Height, rot)
+}
+
+// pageMediaOrBBox returns the page's effective uncropped bounding box in PDF
+// user space, falling back to FPDF_GetPageBoundingBox when /MediaBox is inherited.
+func (e *Engine) pageMediaOrBBox(page uintptr) (l, b, r, top float32, ok bool) {
+	if e.getMediaBox != nil && e.getMediaBox(page, &l, &b, &r, &top) != 0 {
+		l, b, r, top = normalizeBox(l, b, r, top)
+		if r-l >= 0.01 && top-b >= 0.01 {
+			return l, b, r, top, true
+		}
+	}
+	if e.pageBounds != nil {
+		var bbox pdfRect
+		if e.pageBounds(page, &bbox) != 0 {
+			l, b, r, top = normalizeBox(bbox.left, bbox.bottom, bbox.right, bbox.top)
+			if r-l >= 0.01 && top-b >= 0.01 {
+				return l, b, r, top, true
+			}
+		}
+	}
+	return 0, 0, 0, 0, false
 }

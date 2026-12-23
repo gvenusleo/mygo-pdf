@@ -3,6 +3,7 @@ package pdf
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
@@ -22,30 +23,60 @@ const (
 	FormFieldSignature
 )
 
-// FormField describes an AcroForm field on a 1-based page.
+// FormField describes an AcroForm widget on a 1-based page.
+// Index is the widget's 0-based annotation index on the page, which can be
+// passed in [FormValue.WidgetIndex] to disambiguate radio button groups that
+// share one Name.
 type FormField struct {
-	Name     string
-	Label    string
-	Page     int
-	Type     FormFieldType
-	Rect     PageRect
-	Value    string
-	Checked  bool
-	Options  []string
-	Selected []int
-	ReadOnly bool
+	Name        string
+	Label       string
+	ExportValue string
+	Page        int
+	Index       int
+	Type        FormFieldType
+	Rect        PageRect
+	Value       string
+	Checked     bool
+	Options     []string
+	Selected    []int
+	ReadOnly    bool
 }
 
-// FormValue holds an update for an AcroForm field. Set Text for text fields,
-// Checked for checkboxes/radio buttons, or OptionIndex for combo/list boxes.
+// FormValue holds an update for an AcroForm field. Set Text for text fields or
+// editable combo boxes, Checked for checkboxes/radio buttons, OptionIndex for
+// single-select choice fields, or SelectedIndices for multi-select list boxes.
+// Set WidgetIndex when targeting a specific radio button widget in a group.
 type FormValue struct {
-	Text        *string
-	Checked     *bool
-	OptionIndex *int
+	WidgetIndex     *int
+	Text            *string
+	Checked         *bool
+	OptionIndex     *int
+	SelectedIndices []int
+}
+
+func cloneFormValue(v FormValue) pdfium.FormFieldValue {
+	out := pdfium.FormFieldValue{
+		SelectedIndices: slices.Clone(v.SelectedIndices),
+	}
+	if v.WidgetIndex != nil {
+		out.WidgetIndex = new(*v.WidgetIndex)
+	}
+	if v.Text != nil {
+		out.Text = new(*v.Text)
+	}
+	if v.Checked != nil {
+		out.Checked = new(*v.Checked)
+	}
+	if v.OptionIndex != nil {
+		out.OptionIndex = new(*v.OptionIndex)
+	}
+	return out
 }
 
 // ReadFormFields reads all interactive AcroForm fields on a 1-based page and
-// delivers them to onResult on the window's UI thread.
+// delivers them to onResult on the window's UI thread. Once a non-zero request
+// ID is returned, onResult is guaranteed to be called (with an error on
+// cancellation, document switch, or viewer closure).
 func (e *Editor) ReadFormFields(ctx context.Context, page int, onResult func([]FormField, error)) uint64 {
 	if onResult == nil {
 		return 0
@@ -61,12 +92,40 @@ func (e *Editor) ReadFormFields(ctx context.Context, page int, onResult func([]F
 	}
 	e.nextReq++
 	reqID, docID, rev := e.nextReq, e.v.document, e.v.pageRevision(idx)
+	var doneOnce sync.Once
+	finish := func(list []FormField, err error) {
+		doneOnce.Do(func() {
+			cleanup()
+			e.v.publish(func() {
+				if err == nil && e.v.document == docID && !e.v.closed && e.v.pageRevision(idx) == rev {
+					e.formFields[idx] = slices.Clone(list)
+					e.formReq[idx] = rev
+				}
+				onResult(list, err)
+			})
+		})
+	}
 	e.v.worker.submitEdit(&editJob{
 		ctx:      linked,
 		document: docID,
+		onCancel: func() {
+			if err := orig.Err(); err != nil {
+				finish(nil, err)
+			} else {
+				finish(nil, ErrNotEditable)
+			}
+		},
 		run: func(eng *engine, doc *document) {
-			defer cleanup()
-			if linked.Err() != nil || doc == nil || doc.ID != docID {
+			if err := linked.Err(); err != nil {
+				if origErr := orig.Err(); origErr != nil {
+					finish(nil, origErr)
+				} else {
+					finish(nil, ErrNotEditable)
+				}
+				return
+			}
+			if doc == nil || doc.ID != docID {
+				finish(nil, ErrNotEditable)
 				return
 			}
 			raw, err := eng.ListFormFields(linked, doc, idx)
@@ -74,17 +133,7 @@ func (e *Editor) ReadFormFields(ctx context.Context, page int, onResult func([]F
 			if err == nil {
 				list = convertFormFields(raw)
 			}
-			e.v.deliver(orig, func() bool {
-				if e.v.document != docID {
-					return false
-				}
-				if err == nil && e.v.pageRevision(idx) == rev {
-					e.formFields[idx] = slices.Clone(list)
-					e.formReq[idx] = rev
-				}
-				onResult(list, err)
-				return true
-			})
+			finish(list, err)
 		},
 	})
 	return reqID
@@ -92,21 +141,17 @@ func (e *Editor) ReadFormFields(ctx context.Context, page int, onResult func([]F
 
 // SetFormField updates an AcroForm field on a 1-based page with lossless undo support.
 func (e *Editor) SetFormField(ctx context.Context, page int, name string, value FormValue) error {
+	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
 	idx, err := e.checkPage(page)
 	if err != nil {
 		return err
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if name == "" {
+	if name == "" && value.WidgetIndex == nil {
 		return ErrNotFound
 	}
-	pdfVal := pdfium.FormFieldValue{
-		Text:        value.Text,
-		Checked:     value.Checked,
-		OptionIndex: value.OptionIndex,
-	}
+	pdfVal := cloneFormValue(value)
 	e.submitMutation(ctx, e.v.document, func(ctx context.Context, eng *engine, doc *document) (editOutcome, historyOp, error) {
 		return runSetFormField(ctx, eng, doc, idx, name, pdfVal)
 	})
@@ -166,8 +211,7 @@ func (e *Editor) hitFormField(page int, pt PagePoint) (FormField, bool) {
 		if f.ReadOnly {
 			continue
 		}
-		if pt.X >= f.Rect.X && pt.X <= f.Rect.X+f.Rect.W &&
-			pt.Y >= f.Rect.Y && pt.Y <= f.Rect.Y+f.Rect.H {
+		if rectContains(f.Rect, pt) {
 			return f, true
 		}
 	}
@@ -250,11 +294,20 @@ func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.M
 				return
 			}
 			e.ensureWorkerHistory(docID)
-			if kind == 1 {
+			if kind == 1 && doc.CanFillForms() {
 				e.ensureFormPreStash(docCtx, eng, doc, page)
 			}
 			res, err := eng.FormPointerEvent(docCtx, doc, page, kind, pdfPt, fwlMods)
 			if err != nil {
+				e.v.deliver(docCtx, func() bool {
+					if e.v.document != docID {
+						return false
+					}
+					e.err = err
+					e.resetFormFocusUI()
+					e.v.notify()
+					return true
+				})
 				return
 			}
 			if res.Changed {
@@ -287,12 +340,23 @@ func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.M
 				if res.Changed {
 					e.revision++
 					e.v.invalidatePages([]int{page})
+					rev := e.v.pageRevision(page)
 					if fields != nil {
 						e.formFields[page] = fields
-						e.formReq[page] = e.v.pageRevision(page)
+						e.formReq[page] = rev
+					}
+					if _, hadAnnot := e.annotReq[page]; hadAnnot {
+						e.annotReq[page] = rev
 					}
 				} else if res.Handled {
 					e.v.invalidatePages([]int{page})
+					rev := e.v.pageRevision(page)
+					if _, hadAnnot := e.annotReq[page]; hadAnnot {
+						e.annotReq[page] = rev
+					}
+					if _, hadForm := e.formReq[page]; hadForm {
+						e.formReq[page] = rev
+					}
 				}
 				return true
 			})
@@ -328,6 +392,83 @@ func (e *Editor) dispatchFormReplaceText(text string) {
 	})
 }
 
+func (e *Editor) dispatchFormSelectAll() bool {
+	if e.formFocusedPage < 0 || !e.formTextFocused || e.v.document == 0 || e.v.docContext == nil {
+		return false
+	}
+	e.dispatchFormInput(e.formFocusedPage, func(ctx context.Context, eng *engine, doc *document, page int) (pdfium.FormEventResult, error) {
+		return eng.FormSelectAll(ctx, doc, page)
+	})
+	return true
+}
+
+func (e *Editor) dispatchFormCopy(c *ui.Context, cut bool) bool {
+	if e.formFocusedPage < 0 || !e.formTextFocused || e.v.document == 0 || e.v.docContext == nil {
+		return false
+	}
+	page, docID, docCtx := e.formFocusedPage, e.v.document, e.v.docContext
+	e.v.worker.submitEdit(&editJob{
+		ctx:      docCtx,
+		document: docID,
+		run: func(eng *engine, doc *document) {
+			if doc == nil || doc.ID != docID || docCtx.Err() != nil {
+				return
+			}
+			e.ensureWorkerHistory(docID)
+			text, err := eng.FormSelectedText(docCtx, doc, page)
+			if err != nil || text == "" {
+				return
+			}
+			var changed bool
+			if cut && doc.CanFillForms() {
+				e.ensureFormPreStash(docCtx, eng, doc, page)
+				if res, rErr := eng.FormReplaceText(docCtx, doc, page, ""); rErr == nil && res.Handled {
+					e.formStashDirty = true
+					changed = true
+				}
+			}
+			snap := e.workerHistory.snapshot()
+			if e.formStashDirty {
+				snap.dirty, snap.canUndo = true, true
+			}
+			e.v.deliver(docCtx, func() bool {
+				if e.v.document != docID {
+					return false
+				}
+				if c != nil {
+					c.WriteClipboard(text)
+				}
+				if changed {
+					e.histSnap = snap
+					e.revision++
+					e.v.invalidatePages([]int{page})
+					rev := e.v.pageRevision(page)
+					if _, ok := e.annotReq[page]; ok {
+						e.annotReq[page] = rev
+					}
+					if _, ok := e.formReq[page]; ok {
+						e.formReq[page] = rev
+					}
+				}
+				return true
+			})
+		},
+	})
+	return true
+}
+
+func (e *Editor) dispatchFormPaste(c *ui.Context) bool {
+	if e.formFocusedPage < 0 || !e.formTextFocused || c == nil {
+		return false
+	}
+	text := c.Clipboard().Text()
+	if text == "" {
+		return true
+	}
+	e.dispatchFormReplaceText(text)
+	return true
+}
+
 func (e *Editor) dispatchFormInput(page int, fn func(context.Context, *engine, *document, int) (pdfium.FormEventResult, error)) {
 	docID, docCtx := e.v.document, e.v.docContext
 	e.v.worker.submitEdit(&editJob{
@@ -338,7 +479,9 @@ func (e *Editor) dispatchFormInput(page int, fn func(context.Context, *engine, *
 				return
 			}
 			e.ensureWorkerHistory(docID)
-			e.ensureFormPreStash(docCtx, eng, doc, page)
+			if doc.CanFillForms() {
+				e.ensureFormPreStash(docCtx, eng, doc, page)
+			}
 			res, err := fn(docCtx, eng, doc, page)
 			if err != nil {
 				return
@@ -360,6 +503,14 @@ func (e *Editor) dispatchFormInput(page int, fn func(context.Context, *engine, *
 				}
 				if res.Handled || res.Changed {
 					e.v.invalidatePages([]int{page})
+					rev := e.v.pageRevision(page)
+					// Avoid re-running ListAnnotations and ListFormFields on every form keystroke.
+					if _, hadAnnot := e.annotReq[page]; hadAnnot {
+						e.annotReq[page] = rev
+					}
+					if _, hadForm := e.formReq[page]; hadForm {
+						e.formReq[page] = rev
+					}
 				}
 				return true
 			})
@@ -398,9 +549,13 @@ func (e *Editor) blurFormFocus() {
 				}
 				e.histSnap = snap
 				e.v.invalidatePages([]int{page})
+				rev := e.v.pageRevision(page)
 				if fields != nil {
 					e.formFields[page] = fields
-					e.formReq[page] = e.v.pageRevision(page)
+					e.formReq[page] = rev
+				}
+				if _, hadAnnot := e.annotReq[page]; hadAnnot {
+					e.annotReq[page] = rev
 				}
 				return true
 			})
@@ -412,16 +567,18 @@ func convertFormFields(raw []pdfium.FormField) []FormField {
 	out := make([]FormField, len(raw))
 	for i, f := range raw {
 		out[i] = FormField{
-			Name:     f.Name,
-			Label:    f.Label,
-			Page:     f.Page + 1,
-			Type:     FormFieldType(f.Type),
-			Rect:     fromPDFiumRect(f.Rect),
-			Value:    f.Value,
-			Checked:  f.Checked,
-			Options:  f.Options,
-			Selected: f.Selected,
-			ReadOnly: f.ReadOnly,
+			Name:        f.Name,
+			Label:       f.Label,
+			ExportValue: f.ExportValue,
+			Page:        f.Page + 1,
+			Index:       f.Index,
+			Type:        FormFieldType(f.Type),
+			Rect:        fromPDFiumRect(f.Rect),
+			Value:       f.Value,
+			Checked:     f.Checked,
+			Options:     f.Options,
+			Selected:    f.Selected,
+			ReadOnly:    f.ReadOnly,
 		}
 	}
 	return out

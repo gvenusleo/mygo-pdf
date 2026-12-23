@@ -33,8 +33,15 @@ func rectContains(r PageRect, pt PagePoint) bool {
 	return pt.X >= r.X && pt.X <= r.X+r.W && pt.Y >= r.Y && pt.Y <= r.Y+r.H
 }
 
-// pageScale returns DIPs per PDF point for page, accounting for temporary viewer rotation.
+func rectContainsExpanded(r PageRect, pt PagePoint, tol float32) bool {
+	return pt.X >= r.X-tol && pt.X <= r.X+r.W+tol && pt.Y >= r.Y-tol && pt.Y <= r.Y+r.H+tol
+}
+
+// pageScale returns DIPs per PDF point for page using the layout's computed scale.
 func (e *Editor) pageScale(page int, bounds ui.Rect) float32 {
+	if e.v.layout.Scale > 0 {
+		return float32(e.v.layout.Scale)
+	}
 	size := e.v.layout.Size(page)
 	if bounds.W <= 0 || size.Width <= 0 {
 		return 1
@@ -65,10 +72,17 @@ func rotateDelta(dx, dy float32, quarterTurns int) (float32, float32) {
 }
 
 func (e *Editor) hitAnnotation(page int, pt PagePoint, tol float32) (Annotation, bool) {
+	return e.hitAnnotationFilter(page, pt, tol, false)
+}
+
+func (e *Editor) hitAnnotationFilter(page int, pt PagePoint, tol float32, skipMarkup bool) (Annotation, bool) {
 	list := e.annots[page]
 	for i := len(list) - 1; i >= 0; i-- {
 		a := list[i]
 		if !a.Editable {
+			continue
+		}
+		if skipMarkup && isTextMarkupKind(a.Kind) {
 			continue
 		}
 		if annotHitTest(a, pt, tol) {
@@ -80,13 +94,17 @@ func (e *Editor) hitAnnotation(page int, pt PagePoint, tol float32) (Annotation,
 
 func annotHitTest(a Annotation, pt PagePoint, tol float32) bool {
 	switch a.Kind {
-	case AnnotationArrow:
+	case AnnotationArrow, AnnotationLine:
 		return pointSegmentDist(pt, a.LineStart, a.LineEnd) <= tol+max(float32(2), a.StrokeWidth/2)
 	case AnnotationInk:
 		if len(a.Strokes) == 0 {
 			break
 		}
 		limit := tol + max(float32(2), a.StrokeWidth/2)
+		// Fast AABB pre-check avoids scanning every stroke segment on passive pointer moves.
+		if a.Rect.W > 0 && a.Rect.H > 0 && !rectContainsExpanded(a.Rect, pt, limit) {
+			return false
+		}
 		for _, stroke := range a.Strokes {
 			if len(stroke) == 1 && float32(math.Hypot(float64(pt.X-stroke[0].X), float64(pt.Y-stroke[0].Y))) <= limit {
 				return true
@@ -108,23 +126,28 @@ func annotHitTest(a Annotation, pt PagePoint, tol float32) bool {
 			return false
 		}
 	}
-	return pt.X >= a.Rect.X-tol && pt.X <= a.Rect.X+a.Rect.W+tol &&
-		pt.Y >= a.Rect.Y-tol && pt.Y <= a.Rect.Y+a.Rect.H+tol
+	return rectContainsExpanded(a.Rect, pt, tol)
 }
 
-func quadContains(q PageQuad, pt PagePoint, tol float32) bool {
+func quadBounds(q PageQuad) PageRect {
 	minX, minY := q[0].X, q[0].Y
 	maxX, maxY := minX, minY
 	for _, p := range q[1:] {
 		minX, minY = min(minX, p.X), min(minY, p.Y)
 		maxX, maxY = max(maxX, p.X), max(maxY, p.Y)
 	}
-	return pt.X >= minX-tol && pt.X <= maxX+tol && pt.Y >= minY-tol && pt.Y <= maxY+tol
+	return PageRect{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
 }
 
-func selectionQuadsFromGeometry(page int, sel textRange, data *geometry, size PageSize) []PageQuad {
-	if data == nil || len(data.Chars) == 0 || size.Width <= 0 || size.Height <= 0 {
-		return nil
+func quadContains(q PageQuad, pt PagePoint, tol float32) bool {
+	return rectContainsExpanded(quadBounds(q), pt, tol)
+}
+
+// forEachSelectionLine merges contiguous selected character boxes into line-level
+// normalized rectangles shared by selection painting and text-markup creation.
+func forEachSelectionLine(page int, sel textRange, data *geometry, canonicalBounds ui.Rect, fn func(ui.Rect)) {
+	if data == nil || len(data.Chars) == 0 || page < sel.First.Page || page > sel.Last.Page {
+		return
 	}
 	start, end := 0, len(data.Chars)
 	if page == sel.First.Page {
@@ -133,20 +156,8 @@ func selectionQuadsFromGeometry(page int, sel textRange, data *geometry, size Pa
 	if page == sel.Last.Page {
 		end = min(end, sel.Last.Index+1)
 	}
-	pageBounds := ui.Rect{W: size.Width, H: size.Height}
-	var quads []PageQuad
 	var line, prev ui.Rect
 	var wasVert bool
-	flush := func() {
-		if line.W <= 0 || line.H <= 0 {
-			return
-		}
-		x0, y0 := line.X*size.Width, line.Y*size.Height
-		x1, y1 := (line.X+line.W)*size.Width, (line.Y+line.H)*size.Height
-		quads = append(quads, PageQuad{
-			{X: x0, Y: y0}, {X: x1, Y: y0}, {X: x0, Y: y1}, {X: x1, Y: y1},
-		})
-	}
 	for i := min(start, end); i < end; i++ {
 		rect, vert := ui.Rect(data.Chars[i]), false
 		if i < len(data.Selection) {
@@ -155,25 +166,49 @@ func selectionQuadsFromGeometry(page int, sel textRange, data *geometry, size Pa
 		if rect.W <= 0 || rect.H <= 0 {
 			continue
 		}
-		if line.W > 0 && vert == wasVert && sameSelectionLine(prev, rect, pageBounds, vert) {
+		if line.W > 0 && vert == wasVert && sameSelectionLine(prev, rect, canonicalBounds, vert) {
 			x, y := min(line.X, rect.X), min(line.Y, rect.Y)
 			line = ui.Rect{X: x, Y: y, W: max(line.X+line.W, rect.X+rect.W) - x, H: max(line.Y+line.H, rect.Y+rect.H) - y}
 		} else {
-			flush()
+			if line.W > 0 && line.H > 0 {
+				fn(line)
+			}
 			line = rect
 		}
 		prev, wasVert = rect, vert
 	}
-	flush()
+	if line.W > 0 && line.H > 0 {
+		fn(line)
+	}
+}
+
+func selectionQuadsFromGeometry(page int, sel textRange, data *geometry, size PageSize) []PageQuad {
+	if size.Width <= 0 || size.Height <= 0 {
+		return nil
+	}
+	var quads []PageQuad
+	forEachSelectionLine(page, sel, data, ui.Rect{W: size.Width, H: size.Height}, func(line ui.Rect) {
+		x0, y0 := line.X*size.Width, line.Y*size.Height
+		x1, y1 := (line.X+line.W)*size.Width, (line.Y+line.H)*size.Height
+		quads = append(quads, PageQuad{
+			{X: x0, Y: y0}, {X: x1, Y: y0}, {X: x0, Y: y1}, {X: x1, Y: y1},
+		})
+	})
 	return quads
 }
 
 func annotMovable(k AnnotationKind) bool {
-	return k == AnnotationNote || k == AnnotationRect || k == AnnotationArrow || k == AnnotationTextBox || k == AnnotationInk
+	return k == AnnotationNote || k == AnnotationRect || k == AnnotationCircle ||
+		k == AnnotationLine || k == AnnotationArrow || k == AnnotationTextBox ||
+		k == AnnotationInk || k == AnnotationImage
 }
 
 func annotResizable(k AnnotationKind) bool {
-	return k == AnnotationRect || k == AnnotationTextBox
+	return k == AnnotationRect || k == AnnotationCircle || k == AnnotationTextBox || k == AnnotationImage
+}
+
+func isLineKind(k AnnotationKind) bool {
+	return k == AnnotationArrow || k == AnnotationLine
 }
 
 func handlePositions(r PageRect) [8]PagePoint {
@@ -260,7 +295,7 @@ func applyResizeHandle(orig PageRect, h resizeHandle, pt PagePoint) PageRect {
 	return PageRect{X: l, Y: t, W: max(8, r-l), H: max(8, b-t)}
 }
 
-func applyResizeHandleProportional(orig PageRect, h resizeHandle, pt PagePoint) PageRect {
+func applyResizeHandleProportional(orig PageRect, h resizeHandle, pt PagePoint, limit pageSize) PageRect {
 	if orig.W <= 0 || orig.H <= 0 {
 		return applyResizeHandle(orig, h, pt)
 	}
@@ -286,6 +321,25 @@ func applyResizeHandleProportional(orig PageRect, h resizeHandle, pt PagePoint) 
 	} else {
 		w = max(float32(8), hh*ratio)
 	}
+	// Clamp proportionally so neither axis extends outside page bounds.
+	if limit.Width > 0 && limit.Height > 0 {
+		maxW := ax
+		if dx >= 0 {
+			maxW = limit.Width - ax
+		}
+		maxH := ay
+		if dy >= 0 {
+			maxH = limit.Height - ay
+		}
+		if maxW > 0 && w > maxW {
+			w = maxW
+			hh = max(float32(8), w/ratio)
+		}
+		if maxH > 0 && hh > maxH {
+			hh = maxH
+			w = max(float32(8), hh*ratio)
+		}
+	}
 	x1 := ax + float32(math.Copysign(float64(w), dx))
 	y1 := ay + float32(math.Copysign(float64(hh), dy))
 	return PageRect{X: min(ax, x1), Y: min(ay, y1), W: max(8, float32(math.Abs(float64(x1-ax)))), H: max(8, float32(math.Abs(float64(y1-ay))))}
@@ -303,9 +357,9 @@ func rectFromPoints(a, b PagePoint) PageRect {
 
 func snapShapePoint(tool Tool, start, pt PagePoint) PagePoint {
 	switch tool {
-	case ToolArrow:
+	case ToolArrow, ToolLine:
 		return snapArrowAngle(start, pt)
-	case ToolRect:
+	case ToolRect, ToolCircle:
 		dx, dy := float64(pt.X-start.X), float64(pt.Y-start.Y)
 		side := max(math.Abs(dx), math.Abs(dy))
 		return PagePoint{
@@ -332,10 +386,17 @@ func snapArrowAngle(origin, pt PagePoint) PagePoint {
 }
 
 func arrowBoundingRect(start, end PagePoint, strokeWidth float32) PageRect {
-	pad := max(float32(10), strokeWidth*4)
+	return lineBoundingRect(start, end, strokeWidth, true)
+}
+
+func lineBoundingRect(start, end PagePoint, strokeWidth float32, arrow bool) PageRect {
+	pad := max(float32(4), strokeWidth*2)
+	if arrow {
+		pad = max(float32(10), strokeWidth*4)
+	}
 	x0, x1 := min(start.X, end.X), max(start.X, end.X)
 	y0, y1 := min(start.Y, end.Y), max(start.Y, end.Y)
-	return PageRect{X: x0 - pad, Y: y0 - pad, W: (x1 - x0) + 2*pad, H: (y1 - y0) + 2*pad}
+	return PageRect{X: x0 - pad, Y: y0 - pad, W: max(1, x1-x0) + 2*pad, H: max(1, y1-y0) + 2*pad}
 }
 
 func strokesBoundingRect(strokes [][]PagePoint, strokeWidth float32) PageRect {

@@ -1,6 +1,7 @@
 package pdf
 
 import (
+	"image"
 	"slices"
 
 	s "github.com/egoist/mygo/style"
@@ -40,8 +41,11 @@ const (
 	AnnotationNote
 	AnnotationInk
 	AnnotationRect
+	AnnotationCircle
+	AnnotationLine
 	AnnotationArrow
 	AnnotationTextBox
+	AnnotationImage
 )
 
 // MarkupKind selects a text-markup annotation kind.
@@ -64,13 +68,17 @@ const (
 	ToolNote
 	ToolInk
 	ToolRect
+	ToolCircle
+	ToolLine
 	ToolArrow
 	ToolTextBox
+	ToolImage
 	ToolCrop
 )
 
 // ToolStyle configures visual defaults for newly created annotations.
 // A zero Color (A == 0) selects each tool's built-in semantic default color.
+// When Color.A > 0, Color is applied verbatim without overriding its alpha channel.
 type ToolStyle struct {
 	Color       RGBA
 	FillColor   RGBA
@@ -91,16 +99,22 @@ func DefaultToolStyle() ToolStyle {
 
 // EditState is a comparable snapshot of the viewer's editing state reported in [State.Edit].
 type EditState struct {
-	Enabled        bool
-	Revision       uint64
-	Dirty          bool
-	CanUndo        bool
-	CanRedo        bool
-	Tool           Tool
-	Selected       AnnotationID
-	SelectedPage   int
-	HasPendingCrop bool
-	Err            error
+	Enabled         bool
+	Revision        uint64
+	Dirty           bool
+	CanUndo         bool
+	CanRedo         bool
+	CanModify       bool
+	CanAssemble     bool
+	CanAnnotate     bool
+	CanFillForms    bool
+	Dragging        bool
+	Tool            Tool
+	Selected        AnnotationID
+	SelectedPage    int
+	HasPendingCrop  bool
+	HasPendingImage bool
+	Err             error
 }
 
 // Annotation describes an existing PDF annotation in displayed page coordinates.
@@ -139,6 +153,8 @@ type AnnotationSpec struct {
 	Strokes     [][]PagePoint
 	LineStart   PagePoint
 	LineEnd     PagePoint
+	Image       image.Image
+	ImageData   []byte
 }
 
 // AnnotationPatch updates non-nil fields of an existing annotation.
@@ -159,6 +175,7 @@ type AnnotationPatch struct {
 // SaveOptions controls how [Editor.Save] and [Editor.ExportPages] serialize PDFs.
 type SaveOptions struct {
 	// Incremental appends an incremental update when true; otherwise writes a clean copy.
+	// Ignored by [Editor.ExportPages], which always writes a clean standalone PDF.
 	Incremental bool
 	// Version optionally sets the PDF version multiplied by 10 (for example, 17 for PDF 1.7).
 	Version int
@@ -237,30 +254,39 @@ func fromPDFiumStrokes(src [][]pdfium.PagePoint) [][]PagePoint {
 	return out
 }
 
-func kindToSubtype(kind AnnotationKind) (pdfium.AnnotationSubtype, bool) {
+func kindToSubtype(kind AnnotationKind) (st pdfium.AnnotationSubtype, arrow, isImg bool) {
 	switch kind {
 	case AnnotationHighlight:
-		return pdfium.AnnotHighlight, false
+		return pdfium.AnnotHighlight, false, false
 	case AnnotationUnderline:
-		return pdfium.AnnotUnderline, false
+		return pdfium.AnnotUnderline, false, false
 	case AnnotationStrikeout:
-		return pdfium.AnnotStrikeout, false
+		return pdfium.AnnotStrikeout, false, false
 	case AnnotationNote:
-		return pdfium.AnnotText, false
+		return pdfium.AnnotText, false, false
 	case AnnotationInk:
-		return pdfium.AnnotInk, false
+		return pdfium.AnnotInk, false, false
 	case AnnotationRect:
-		return pdfium.AnnotSquare, false
+		return pdfium.AnnotSquare, false, false
+	case AnnotationCircle:
+		return pdfium.AnnotCircle, false, false
+	case AnnotationLine:
+		return pdfium.AnnotLine, false, false
 	case AnnotationArrow:
-		return pdfium.AnnotLine, true
+		return pdfium.AnnotLine, true, false
 	case AnnotationTextBox:
-		return pdfium.AnnotFreeText, false
+		return pdfium.AnnotFreeText, false, false
+	case AnnotationImage:
+		return pdfium.AnnotStamp, false, true
 	default:
-		return pdfium.AnnotUnknown, false
+		return pdfium.AnnotUnknown, false, false
 	}
 }
 
-func subtypeToKind(st pdfium.AnnotationSubtype, arrow bool) AnnotationKind {
+func subtypeToKind(st pdfium.AnnotationSubtype, arrow, isImg bool) AnnotationKind {
+	if isImg {
+		return AnnotationImage
+	}
 	if arrow {
 		return AnnotationArrow
 	}
@@ -277,8 +303,10 @@ func subtypeToKind(st pdfium.AnnotationSubtype, arrow bool) AnnotationKind {
 		return AnnotationInk
 	case pdfium.AnnotSquare:
 		return AnnotationRect
+	case pdfium.AnnotCircle:
+		return AnnotationCircle
 	case pdfium.AnnotLine:
-		return AnnotationArrow
+		return AnnotationLine
 	case pdfium.AnnotFreeText:
 		return AnnotationTextBox
 	default:
@@ -290,7 +318,7 @@ func fromPDFiumAnnotation(a pdfium.Annotation) Annotation {
 	return Annotation{
 		ID:          AnnotationID(a.ID),
 		Page:        a.Page + 1,
-		Kind:        subtypeToKind(a.Subtype, a.Arrow),
+		Kind:        subtypeToKind(a.Subtype, a.Arrow, a.IsImage),
 		Rect:        fromPDFiumRect(a.Rect),
 		Color:       fromPDFiumRGBA(a.Color),
 		FillColor:   fromPDFiumRGBA(a.Interior),
@@ -308,7 +336,7 @@ func fromPDFiumAnnotation(a pdfium.Annotation) Annotation {
 }
 
 func toPDFiumAnnotation(id AnnotationID, pageIndex int, spec AnnotationSpec) (pdfium.Annotation, bool) {
-	st, arrow := kindToSubtype(spec.Kind)
+	st, arrow, isImg := kindToSubtype(spec.Kind)
 	if st == pdfium.AnnotUnknown {
 		return pdfium.Annotation{}, false
 	}
@@ -328,8 +356,11 @@ func toPDFiumAnnotation(id AnnotationID, pageIndex int, spec AnnotationSpec) (pd
 		Strokes:     toPDFiumStrokes(spec.Strokes),
 		LineStart:   toPDFiumPoint(spec.LineStart),
 		LineEnd:     toPDFiumPoint(spec.LineEnd),
-		HasLine:     spec.Kind == AnnotationArrow,
+		HasLine:     spec.Kind == AnnotationArrow || spec.Kind == AnnotationLine,
 		Arrow:       arrow,
+		IsImage:     isImg,
+		Image:       spec.Image,
+		ImageData:   slices.Clone(spec.ImageData),
 		Editable:    true,
 	}, true
 }
@@ -341,6 +372,45 @@ func cloneStrokes(src [][]PagePoint) [][]PagePoint {
 	out := make([][]PagePoint, len(src))
 	for i, s := range src {
 		out[i] = slices.Clone(s)
+	}
+	return out
+}
+
+func clonePatch(p AnnotationPatch) AnnotationPatch {
+	out := AnnotationPatch{}
+	if p.Rect != nil {
+		out.Rect = new(*p.Rect)
+	}
+	if p.Color != nil {
+		out.Color = new(*p.Color)
+	}
+	if p.FillColor != nil {
+		out.FillColor = new(*p.FillColor)
+	}
+	if p.HasFill != nil {
+		out.HasFill = new(*p.HasFill)
+	}
+	if p.StrokeWidth != nil {
+		out.StrokeWidth = new(*p.StrokeWidth)
+	}
+	if p.FontSize != nil {
+		out.FontSize = new(*p.FontSize)
+	}
+	if p.FontFamily != nil {
+		out.FontFamily = new(*p.FontFamily)
+	}
+	if p.Contents != nil {
+		out.Contents = new(*p.Contents)
+	}
+	if p.Strokes != nil {
+		cloned := cloneStrokes(*p.Strokes)
+		out.Strokes = &cloned
+	}
+	if p.LineStart != nil {
+		out.LineStart = new(*p.LineStart)
+	}
+	if p.LineEnd != nil {
+		out.LineEnd = new(*p.LineEnd)
 	}
 	return out
 }
@@ -382,10 +452,15 @@ func (v *Viewer) pageToViewRect(page int, r PageRect, bounds ui.Rect) ui.Rect {
 	return ui.Rect{X: left, Y: top, W: right - left, H: bottom - top}
 }
 
-// invalidatePages bumps the per-page revision for each edited page and evicts its
-// stale tiles and metadata while retaining the previous whole-page bitmap as a
-// flicker-free fallback until the updated raster arrives.
+// invalidatePages bumps the per-page revision for each edited page and preserves
+// existing tiles in tilePreviews (alongside the previous whole-page bitmap) so
+// edited pages transition cleanly without flashing blank or blurry.
 func (v *Viewer) invalidatePages(pages []int) {
+	v.invalidatePagesWithText(pages, false)
+	v.redraw()
+}
+
+func (v *Viewer) invalidatePagesWithText(pages []int, evictText bool) {
 	if len(pages) == 0 || len(v.pages) == 0 {
 		return
 	}
@@ -395,36 +470,71 @@ func (v *Viewer) invalidatePages(pages []int) {
 		v.pageRev = grown
 	}
 	dirty := make(map[int]struct{}, len(pages))
+	keepPreview := make(map[rasterKey]struct{})
 	for _, p := range pages {
 		if p < 0 || p >= len(v.pages) {
 			continue
 		}
+		// Snapshot currently rendered tiles into tilePreviews before bumping pageRev so
+		// tile-mode pages stay sharp until the updated revision tiles arrive.
+		var rendered []rasterKey
+		for _, k := range v.tileKeysForPage(p) {
+			if v.tiles[k].frame != nil {
+				rendered = append(rendered, k)
+			}
+		}
+		if len(rendered) > 0 {
+			v.rememberTileGrid(p, rendered)
+		}
+		for _, k := range v.tilePreviews[p] {
+			if v.tiles[k].frame != nil {
+				keepPreview[k] = struct{}{}
+			}
+		}
 		v.pageRev[p]++
 		dirty[p] = struct{}{}
-		v.evictPageMetadataAndErrors(p)
+		v.evictPageErrors(p, evictText)
+		if v.hasSelection && p >= v.selection.First.Page && p <= v.selection.Last.Page {
+			v.hasSelection = false
+		}
 	}
 	for key := range v.tiles {
 		if _, hit := dirty[key.Page]; hit {
-			v.removeTile(key)
+			if _, keep := keepPreview[key]; !keep {
+				v.removeTile(key)
+			}
 		}
 	}
 	v.tileRev++
-	v.redraw()
 }
 
-func (v *Viewer) evictPageMetadataAndErrors(p int) {
+func (v *Viewer) evictPageErrors(p int, evictText bool) {
 	if entry, ok := v.cache[p]; ok && entry.err != nil {
 		entry.failed, entry.err = rasterKey{}, nil
 		v.cache[p] = entry
 	}
-	delete(v.tilePreviews, p)
-	if entry, ok := v.metadata[p]; ok {
-		v.metadataBytes -= entry.bytes
-		delete(v.metadata, p)
-		v.metadataOrder = slices.DeleteFunc(v.metadataOrder, func(idx int) bool { return idx == p })
+	if evictText {
+		if entry, ok := v.metadata[p]; ok {
+			v.metadataBytes -= entry.bytes
+			delete(v.metadata, p)
+			v.metadataOrder = slices.DeleteFunc(v.metadataOrder, func(idx int) bool { return idx == p })
+		}
 	}
 	if v.findMatch != nil && v.findMatch.Page == p {
 		v.findMatch = nil
 		v.findState.Page = 0
 	}
+}
+
+// repaintPageOverlay repaints a single mounted page node without forcing a full
+// viewport relayout, keeping high-frequency drag and ink gestures smooth.
+func (v *Viewer) repaintPageOverlay(page int) {
+	if v.mounted && v.document != 0 {
+		if node := v.pageNodes[pageNodeKey{v.document, page}]; node != nil && node.el.Valid() {
+			node.el.Repaint()
+			v.notify()
+			return
+		}
+	}
+	v.redraw()
 }

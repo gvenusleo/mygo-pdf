@@ -145,9 +145,22 @@ func (v *Viewer) onKey(ev ui.KeyEvent) bool {
 	}
 	editingText := v.editor != nil && v.editor.EditingText()
 	inlineActive := v.editor != nil && v.editor.inlineEdit.active
+	formTextActive := v.editor != nil && v.editor.formTextFocused
 	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&^(ui.Cmd|ui.Ctrl) == 0 {
 		if inlineActive {
 			return false
+		}
+		if formTextActive {
+			switch ev.Key {
+			case ui.KeyA:
+				return v.editor.dispatchFormSelectAll()
+			case ui.KeyC:
+				return v.editor.dispatchFormCopy(ui.Current(), false)
+			case ui.KeyX:
+				return v.editor.dispatchFormCopy(ui.Current(), true)
+			case ui.KeyV:
+				return v.editor.dispatchFormPaste(ui.Current())
+			}
 		}
 		switch ev.Key {
 		case ui.KeyC:
@@ -166,9 +179,9 @@ func (v *Viewer) onKey(ev ui.KeyEvent) bool {
 			return false
 		}
 	}
-	if editingText && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
-		// Never swallow unmodified/Shift '-', '_', '=', '+', '0', ')' while typing
-		// inside an inline TextArea or an interactive AcroForm text field.
+	if inlineActive || (editingText && ev.Mods&(ui.Cmd|ui.Ctrl) == 0) {
+		// Never swallow typing keys or trigger zoom while editing inside an inline
+		// TextArea or an interactive AcroForm text field.
 		return false
 	}
 	if ev.Mods&^(ui.Cmd|ui.Ctrl|ui.Shift) != 0 {
@@ -191,7 +204,7 @@ func (v *Viewer) onKey(ev ui.KeyEvent) bool {
 func (v *Viewer) copySelection(c *ui.Context) {
 	if v.hasSelection && c != nil {
 		if v.editor != nil {
-			v.editor.copiedTextBox = nil
+			v.editor.copiedAnnot = nil
 		}
 		v.worker.submitCopy(copyJob{ctx: v.docContext, document: v.document, selected: v.selection, apply: c.WriteClipboard})
 	}

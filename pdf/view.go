@@ -61,6 +61,30 @@ func (c viewerCommandClient) ReadOnly() bool {
 }
 
 func (c viewerCommandClient) Command(name string, run bool) bool {
+	if c.v.editor != nil && c.v.editor.formTextFocused {
+		switch name {
+		case "selectAll":
+			if run {
+				c.v.editor.dispatchFormSelectAll()
+			}
+			return true
+		case "copy":
+			if run {
+				c.v.editor.dispatchFormCopy(c.v.ctx, false)
+			}
+			return true
+		case "cut":
+			if run {
+				c.v.editor.dispatchFormCopy(c.v.ctx, true)
+			}
+			return true
+		case "paste":
+			if run {
+				c.v.editor.dispatchFormPaste(c.v.ctx)
+			}
+			return true
+		}
+	}
 	if name != "copy" {
 		return false
 	}
@@ -524,16 +548,22 @@ func (v *Viewer) paintPage(p *ui.Painter, bounds ui.Rect, doc uint64, index int)
 		return
 	}
 	frame := v.cache[index].frame
+	var base *dragBaseFrame
 	if v.editor != nil {
-		if base := v.editor.dragBaseForPage(doc, index); base != nil {
-			v.paintPreviewImage(p, base, bounds)
-		} else {
-			v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand)
-		}
-	} else {
-		v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand)
+		base = v.editor.dragBaseForPage(doc, index)
 	}
-	if frame != nil {
+	if base != nil && base.frame != nil {
+		v.paintPreviewImage(p, base.frame, bounds)
+	} else {
+		var overrideTiles map[image.Rectangle]*pageFrame
+		var overrideSize image.Point
+		if base != nil && len(base.tiles) > 0 {
+			overrideTiles, overrideSize = base.tiles, base.tileSize
+		}
+		v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand, overrideTiles, overrideSize)
+	}
+	hasContent := frame != nil || base != nil || len(v.tileKeysForPage(index)) > 0 || len(v.tilePreviews[index]) > 0
+	if hasContent {
 		v.paintFindHighlight(p, index, bounds)
 		if data := v.metadata[index].data; data != nil {
 			v.paintSelectionHighlight(p, index, data, bounds)
@@ -544,15 +574,25 @@ func (v *Viewer) paintPage(p *ui.Painter, bounds ui.Rect, doc uint64, index int)
 	}
 }
 
-func (v *Viewer) paintPageBitmaps(p *ui.Painter, bounds, pageRect ui.Rect, page int, frame *pageFrame, demand pageRasterDemand) {
+func (v *Viewer) paintPageBitmaps(p *ui.Painter, bounds, pageRect ui.Rect, page int, frame *pageFrame, demand pageRasterDemand, overrideTiles map[image.Rectangle]*pageFrame, overrideSize image.Point) {
 	deferred := demand.preview.Scale != 0
 	current := v.tileKeysForPage(page)
 	if deferred {
 		current = nil
 	}
 	if !deferred && v.tilesCoverViewport(page, pageRect) {
-		v.paintTiles(p, bounds, page, current)
+		v.paintTiles(p, bounds, page, current, overrideTiles, overrideSize)
 		return
+	}
+	// When only the page revision changed at identical tile resolution (during an edit),
+	// keep painting the previous tile grid with exact paintTiles coordinates until all
+	// updated tiles arrive—avoiding viewport rounding shifts and partial-tile tearing.
+	if !deferred && len(current) > 0 {
+		if prev := v.tilePreviews[page]; len(prev) > 0 && prev[0].Size == current[0].Size && prev[0].Revision != current[0].Revision {
+			if v.paintSameSizeTileTransition(p, bounds, page, frame, current, prev, overrideTiles, overrideSize) {
+				return
+			}
+		}
 	}
 	if len(v.tilePreviews[page]) > 0 {
 		full := v.pageRasterKey(v.layout, page, render.FullPageResolution(v.scale))
@@ -566,7 +606,50 @@ func (v *Viewer) paintPageBitmaps(p *ui.Painter, bounds, pageRect ui.Rect, page 
 	if frame != nil {
 		v.paintPreviewImage(p, frame, bounds)
 	}
-	v.paintTiles(p, bounds, page, current)
+	v.paintTiles(p, bounds, page, current, overrideTiles, overrideSize)
+}
+
+func (v *Viewer) paintSameSizeTileTransition(p *ui.Painter, bounds ui.Rect, page int, fallback *pageFrame, current, prev []rasterKey, overrideTiles map[image.Rectangle]*pageFrame, overrideSize image.Point) bool {
+	prevByTile := make(map[image.Rectangle]*pageFrame, len(prev))
+	for _, pk := range prev {
+		if f := v.tiles[pk].frame; f != nil {
+			prevByTile[pk.Tile] = f
+		}
+	}
+	if len(prevByTile) == 0 {
+		return false
+	}
+	// If any visible tile slot is missing from the previous grid (e.g. user scrolled
+	// mid-edit), paint the whole-page fallback underneath to avoid gaps.
+	missingSlot := false
+	for _, k := range current {
+		if prevByTile[k.Tile] == nil && v.tiles[k].frame == nil {
+			missingSlot = true
+			break
+		}
+	}
+	if missingSlot && fallback != nil {
+		v.paintPreviewImage(p, fallback, bounds)
+	}
+	for _, key := range current {
+		var f *pageFrame
+		if len(overrideTiles) > 0 && key.Size == overrideSize {
+			f = overrideTiles[key.Tile]
+		}
+		if f == nil {
+			// Hold the consistent previous-revision tile until tilesCoverViewport flips
+			// atomically, preventing partial double-blending under pendingOverlay.
+			f = prevByTile[key.Tile]
+		}
+		if f == nil {
+			f = v.tiles[key].frame
+		}
+		if f == nil {
+			continue
+		}
+		paintOneTile(p, bounds, key, f)
+	}
+	return true
 }
 
 func (v *Viewer) paintPreviewImage(p *ui.Painter, frame *pageFrame, bounds ui.Rect) {
@@ -605,64 +688,52 @@ func (v *Viewer) tileGridCoversViewport(bounds ui.Rect, size image.Point, keys [
 	return missing == 0
 }
 
-func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rasterKey) {
+func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rasterKey, overrideTiles map[image.Rectangle]*pageFrame, overrideSize image.Point) {
 	for _, key := range keys {
-		frame := v.tiles[key].frame
-		if key.Page != page || frame == nil {
+		if key.Page != page {
 			continue
 		}
-		x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
-		// Painter snaps both images and fills to the same device pixel grid.
-		x0 := bounds.X + float32(key.Tile.Min.X)*x
-		y0 := bounds.Y + float32(key.Tile.Min.Y)*y
-		x1 := bounds.X + float32(key.Tile.Max.X)*x
-		y1 := bounds.Y + float32(key.Tile.Max.Y)*y
-		dst := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
-		if frame.solid {
-			p.Fill(dst, frame.solidColor, 0)
+		var frame *pageFrame
+		if len(overrideTiles) > 0 && key.Size == overrideSize {
+			frame = overrideTiles[key.Tile]
+		}
+		if frame == nil {
+			frame = v.tiles[key].frame
+		}
+		if frame == nil {
 			continue
 		}
-		p.Image(frame.bitmap, dst, ui.FillBox)
+		paintOneTile(p, bounds, key, frame)
 	}
+}
+
+func paintOneTile(p *ui.Painter, bounds ui.Rect, key rasterKey, frame *pageFrame) {
+	x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
+	// Painter snaps both images and fills to the same device pixel grid.
+	x0 := bounds.X + float32(key.Tile.Min.X)*x
+	y0 := bounds.Y + float32(key.Tile.Min.Y)*y
+	x1 := bounds.X + float32(key.Tile.Max.X)*x
+	y1 := bounds.Y + float32(key.Tile.Max.Y)*y
+	dst := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+	if frame.solid {
+		p.Fill(dst, frame.solidColor, 0)
+		return
+	}
+	p.Image(frame.bitmap, dst, ui.FillBox)
 }
 
 func (v *Viewer) paintSelectionHighlight(p *ui.Painter, page int, data *geometry, bounds ui.Rect) {
 	if !v.hasSelection || page < v.selection.First.Page || page > v.selection.Last.Page {
 		return
 	}
-	start, end := 0, len(data.Chars)
-	if page == v.selection.First.Page {
-		start = min(v.selection.First.Index, end)
-	}
-	if page == v.selection.Last.Page {
-		end = min(end, v.selection.Last.Index+1)
-	}
 	color := s.Palette.Selection
 	canonicalBounds := bounds
 	if v.rotation%2 != 0 {
 		canonicalBounds.W, canonicalBounds.H = bounds.H, bounds.W
 	}
-	var line, previous ui.Rect
-	var wasVertical bool
-	for i := min(start, end); i < end; i++ {
-		rect, vertical := ui.Rect(data.Chars[i]), false
-		if i < len(data.Selection) {
-			box := data.Selection[i]
-			rect, vertical = ui.Rect(box.Rect), box.Vertical
-		}
-		if rect.W <= 0 || rect.H <= 0 {
-			continue
-		}
-		if line.W > 0 && vertical == wasVertical && sameSelectionLine(previous, rect, canonicalBounds, vertical) {
-			x, y := min(line.X, rect.X), min(line.Y, rect.Y)
-			line = ui.Rect{X: x, Y: y, W: max(line.X+line.W, rect.X+rect.W) - x, H: max(line.Y+line.H, rect.Y+rect.H) - y}
-		} else {
-			v.paintHighlight(p, pdfium.Rect(line), bounds, color)
-			line = rect
-		}
-		previous, wasVertical = rect, vertical
-	}
-	v.paintHighlight(p, pdfium.Rect(line), bounds, color)
+	forEachSelectionLine(page, v.selection, data, canonicalBounds, func(line ui.Rect) {
+		v.paintHighlight(p, pdfium.Rect(line), bounds, color)
+	})
 }
 
 func sameSelectionLine(a, b, page ui.Rect, vertical bool) bool {

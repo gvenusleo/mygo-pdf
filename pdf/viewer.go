@@ -36,6 +36,7 @@ type Viewer struct {
 	dimensionErrors    map[int]error
 	rotation           int
 	outlineID          uint64
+	metaID             uint64
 	cancelOutline      context.CancelFunc
 	findState          FindState
 	cancelFind         context.CancelFunc
@@ -213,7 +214,7 @@ func (v *Viewer) finishLoad(doc *document, plan loadPlan, frames []*pageFrame, e
 	v.docContext, v.cancelDoc = context.WithCancel(context.Background())
 	v.document, v.pages, v.pageRev = doc.ID, doc.Pages, nil
 	if v.editor != nil {
-		v.editor.resetForDocument(doc.ID)
+		v.editor.resetForDocument(doc.ID, doc.CanModify(), doc.CanAssemble(), doc.CanAnnotate(), doc.CanFillForms())
 	}
 	v.pendingNavigation, v.dimensionErrors = nil, nil
 	v.worker.startDimensions(plan, v.docContext)
@@ -270,7 +271,7 @@ func (v *Viewer) clearDocument() {
 	}
 	v.document, v.pages, v.pageRev, v.wanted = 0, nil, nil, nil
 	if v.editor != nil {
-		v.editor.resetForDocument(0)
+		v.editor.resetForDocument(0, false, false, false, false)
 	}
 	v.prefetch = rasterKey{}
 	v.missingBitmaps = 0

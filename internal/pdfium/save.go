@@ -66,8 +66,8 @@ func writeBlock(_ uintptr, data unsafe.Pointer, size cLong) uintptr {
 }
 
 // Save serializes doc to w without modifying the underlying input source.
-func (e *Engine) Save(ctx context.Context, doc *Document, w io.Writer, opts SaveOptions) error {
-	if doc == nil || doc.handle == 0 {
+func (e *Engine) Save(ctx context.Context, doc *Document, w io.Writer, opts SaveOptions) (err error) {
+	if doc == nil {
 		return ErrInvalidPDF
 	}
 	if w == nil {
@@ -78,7 +78,10 @@ func (e *Engine) Save(ctx context.Context, doc *Document, w io.Writer, opts Save
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 {
+		return ErrInvalidPDF
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	runtime.LockOSThread()
@@ -86,11 +89,12 @@ func (e *Engine) Save(ctx context.Context, doc *Document, w io.Writer, opts Save
 	// Flush any idle page handle so pending edits are finalized before serialization.
 	e.flushCachedPage(doc)
 	doc.startRead(ctx)
-	err := e.saveHandle(ctx, doc.handle, w, opts)
-	if readErr := doc.finishRead(); readErr != nil && err == nil {
-		err = readErr
-	}
-	return err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			err = readErr
+		}
+	}()
+	return e.saveHandle(ctx, doc.handle, w, opts)
 }
 
 func (e *Engine) saveHandle(ctx context.Context, handle uintptr, w io.Writer, opts SaveOptions) error {

@@ -116,7 +116,7 @@ func (v *Viewer) midGesturePreview(first, last int, demand pageRasterDemand) (ra
 	}
 	if mid := v.zoomGesture.midPreview; mid.Document != 0 {
 		entry := v.cache[mid.Page]
-		if mid.Document != v.document || mid.Rotation != v.rotation || mid.Page < first || mid.Page > last ||
+		if mid.Document != v.document || mid.Revision != v.pageRevision(mid.Page) || mid.Rotation != v.rotation || mid.Page < first || mid.Page > last ||
 			mid.Size.X*mid.Size.Y*4 > demand.budget ||
 			(entry.frame != nil && entry.frame.key == mid) || entry.failed == mid {
 			v.zoomGesture.midPreview = rasterKey{}

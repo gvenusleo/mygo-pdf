@@ -78,8 +78,11 @@ type Options struct {
 	// When false, read-only viewing skips edit state, annotation indexing, and
 	// form-fill initialization.
 	Editable bool
-	// FontResolver optionally returns TrueType/OpenType font bytes for inserted
-	// text and FreeText annotations (for example, CJK system or bundled fonts).
+	// FontResolver optionally returns standalone TrueType (.ttf) font bytes for
+	// inserted text and FreeText annotations (for example, CJK system or bundled fonts).
+	// It runs on the viewer's background worker goroutine, so implementations must be
+	// concurrency-safe. TrueType collections (.ttc) and CFF OpenType (.otf) files are
+	// not supported by PDFium. Returning a non-nil error fails the text operation.
 	// When nil, PDFium standard fonts are used.
 	FontResolver func(family, sample string) ([]byte, error)
 	// OnLink receives validated http, https and mailto URLs on the UI thread.

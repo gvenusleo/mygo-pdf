@@ -26,6 +26,8 @@ type demo struct {
 	openName       string
 	opening        bool
 	outlineID      uint64
+	metaID         uint64
+	metaLoadedGen  uint64
 
 	status         *ui.Signal[pdf.State]
 	readErr        *ui.Signal[error]
@@ -37,10 +39,12 @@ type demo struct {
 	findQuery      *ui.Signal[string]
 	showFind       *ui.Signal[bool]
 	showEdit       *ui.Signal[bool]
+	showInfo       *ui.Signal[bool]
 	showOutline    *ui.Signal[bool]
 	outlineWidth   *ui.Signal[float32]
 	outline        *ui.Signal[pdf.OutlineResult]
 	outlineLoading *ui.Signal[bool]
+	docMeta        *ui.Signal[pdf.DocumentMetadata]
 	expanded       *ui.Set[string]
 	outlineRows    *ui.Memo[[]outlineRow]
 	pageField      *ui.TextInputElement
@@ -65,10 +69,12 @@ func newDemo() *demo {
 		findQuery:      ui.NewSignal(""),
 		showFind:       ui.NewSignal(false),
 		showEdit:       ui.NewSignal(false),
+		showInfo:       ui.NewSignal(false),
 		showOutline:    ui.NewSignal(true),
 		outlineWidth:   ui.NewSignal[float32](180),
 		outline:        ui.NewSignalFunc(pdf.OutlineResult{}, nil),
 		outlineLoading: ui.NewSignal(false),
+		docMeta:        ui.NewSignal(pdf.DocumentMetadata{}),
 		expanded:       ui.NewSet[string](),
 		annotColorIdx:  ui.NewSignal(0),
 		annotText:      ui.NewSignal(""),
@@ -141,6 +147,11 @@ func (d *demo) setPreview(on bool) {
 	if on == d.preview.Peek() {
 		return
 	}
+	if on {
+		if ed := d.viewer.Editor(); ed != nil {
+			ed.SetTool(pdf.ToolSelect)
+		}
+	}
 	d.pageEntry.Set(pageLabel(d.status.Peek().Page))
 	d.preview.Set(on)
 }
@@ -152,7 +163,8 @@ func (d *demo) view() {
 	}, nil)
 	ui.Shortcut(ui.Cmd, ui.KeyP, func() { d.setPreview(!d.preview.Peek()) })
 	ui.Shortcut(ui.Cmd, ui.KeyO, d.open)
-	ui.Shortcut(ui.Cmd, ui.KeyS, d.saveAs)
+	ui.Shortcut(ui.Cmd, ui.KeyS, d.save)
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyS, d.saveAs)
 	ui.Shortcut(ui.Cmd, ui.KeyF, d.focusFind)
 	ui.Shortcut(ui.Cmd, ui.KeyZ, d.undoShortcut)
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ, d.redoShortcut)
@@ -169,6 +181,7 @@ func (d *demo) view() {
 		ui.Show(func() bool { return !d.preview.Get() }, func() {
 			d.toolbar()
 			ui.Show(d.showEdit.Get, d.editBar)
+			ui.Show(d.showInfo.Get, d.infoBar)
 			ui.Show(d.showFind.Get, d.findBar)
 			ui.Divider()
 		})
@@ -180,7 +193,8 @@ func (d *demo) view() {
 				})
 				ui.Show(func() bool {
 					st := d.status.Get()
-					return !d.preview.Get() && d.showEdit.Get() && (d.selectedAnnot.Get().ID != "" || st.Edit.HasPendingCrop)
+					return !d.preview.Get() && d.showEdit.Get() &&
+						(d.selectedAnnot.Get().ID != "" || st.Edit.HasPendingCrop || st.Edit.HasPendingImage)
 				}, d.floatingAnnotBar)
 			})
 		}).

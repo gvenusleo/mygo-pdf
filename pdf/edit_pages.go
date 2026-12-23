@@ -20,8 +20,8 @@ const (
 
 // RotatePages persistently rotates the given 1-based pages by quarterTurns clockwise.
 func (e *Editor) RotatePages(ctx context.Context, pages []int, quarterTurns int) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err := e.beginMutation(ctx); err != nil {
+		return err
 	}
 	indices, err := e.toZeroBasedUnique(pages)
 	if err != nil {
@@ -55,8 +55,8 @@ func (e *Editor) RotatePages(ctx context.Context, pages []int, quarterTurns int)
 
 // CropPage sets the crop box of a 1-based page from a displayed page rectangle.
 func (e *Editor) CropPage(ctx context.Context, page int, rect PageRect) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err := e.beginMutation(ctx); err != nil {
+		return err
 	}
 	idx, err := e.checkPage(page)
 	if err != nil {
@@ -90,8 +90,8 @@ func (e *Editor) CropPage(ctx context.Context, page int, rect PageRect) error {
 
 // ResetCrop restores the given 1-based pages' crop boxes to their media boxes.
 func (e *Editor) ResetCrop(ctx context.Context, pages []int) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err := e.beginMutation(ctx); err != nil {
+		return err
 	}
 	indices, err := e.toZeroBasedUnique(pages)
 	if err != nil {
@@ -99,9 +99,12 @@ func (e *Editor) ResetCrop(ctx context.Context, pages []int) error {
 	}
 	docID := e.v.document
 	e.submitMutation(ctx, docID, func(ctx context.Context, eng *engine, doc *document) (editOutcome, historyOp, error) {
-		prevs, sizes, err := eng.ResetCrop(ctx, doc, indices)
+		prevs, sizes, changed, err := eng.ResetCrop(ctx, doc, indices)
 		if err != nil {
 			return editOutcome{}, historyOp{}, err
+		}
+		if !changed {
+			return editOutcome{noOp: true}, historyOp{}, nil
 		}
 		outcome := editOutcome{dirtyPages: indices, pages: sizes}
 		op := historyOp{
@@ -110,7 +113,7 @@ func (e *Editor) ResetCrop(ctx context.Context, pages []int) error {
 				return editOutcome{dirtyPages: indices, pages: s}, err
 			},
 			redo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
-				_, s, err := eng.ResetCrop(ctx, doc, indices)
+				_, s, _, err := eng.ResetCrop(ctx, doc, indices)
 				return editOutcome{dirtyPages: indices, pages: s}, err
 			},
 		}
@@ -122,10 +125,7 @@ func (e *Editor) ResetCrop(ctx context.Context, pages []int) error {
 // InsertBlankPage inserts a blank page after the 1-based afterPage (0 inserts before page 1).
 // A zero size defaults to A4 (595.28 x 841.89 pt).
 func (e *Editor) InsertBlankPage(ctx context.Context, afterPage int, size PageSize) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := e.checkReady(); err != nil {
+	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
 	if afterPage < 0 || afterPage > len(e.v.pages) {
@@ -164,8 +164,8 @@ func (e *Editor) InsertBlankPage(ctx context.Context, afterPage int, size PageSi
 
 // DeletePages removes the specified 1-based pages with lossless stash-backed undo.
 func (e *Editor) DeletePages(ctx context.Context, pages []int) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err := e.beginMutation(ctx); err != nil {
+		return err
 	}
 	indices, err := e.toZeroBasedUnique(pages)
 	if err != nil {
@@ -218,10 +218,7 @@ func (e *Editor) DeletePages(ctx context.Context, pages []int) error {
 // MovePages moves the given unique 1-based pages so they appear starting at 1-based
 // position destPage (in [1, PageCount-len(pages)+1] of the resulting document).
 func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := e.checkReady(); err != nil {
+	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
 	if len(pages) == 0 {
@@ -242,7 +239,7 @@ func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error
 	}
 	destIndex := destPage - 1
 	if destIndex < 0 || destIndex > len(e.v.pages)-len(indices) {
-		return fmt.Errorf("%w: destination %d", ErrInvalidPage, destPage)
+		return fmt.Errorf("%w: destination %d out of range", ErrInvalidPage, destPage)
 	}
 	docID := e.v.document
 	e.submitMutation(ctx, docID, func(ctx context.Context, eng *engine, doc *document) (editOutcome, historyOp, error) {
@@ -250,11 +247,10 @@ func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error
 		if err != nil {
 			return editOutcome{}, historyOp{}, err
 		}
-		// Compute the inverse permutation so Undo restores the exact prior order.
-		invOrder := make([]int, len(oldToNew))
-		for oldIdx, newIdx := range oldToNew {
-			invOrder[oldIdx] = newIdx
+		if isIdentityMap(oldToNew) {
+			return editOutcome{noOp: true}, historyOp{}, nil
 		}
+		invOrder := slices.Clone(oldToNew)
 		outcome := editOutcome{pages: sizes, oldToNew: oldToNew}
 		op := historyOp{
 			undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
@@ -271,17 +267,26 @@ func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error
 	return nil
 }
 
+func isIdentityMap(m []int) bool {
+	for i, v := range m {
+		if i != v {
+			return false
+		}
+	}
+	return true
+}
+
 // ImportPages imports 1-based srcPages (or all pages when empty) from src bytes
 // after the 1-based afterPage (0 inserts before page 1).
 func (e *Editor) ImportPages(ctx context.Context, src []byte, srcPassword string, srcPages []int, afterPage int) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := e.checkReady(); err != nil {
+	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
 	if len(src) == 0 {
 		return ErrInvalidPDF
+	}
+	if len(src) > MaxPDFBytes {
+		return ErrLimit
 	}
 	if afterPage < 0 || afterPage > len(e.v.pages) {
 		return fmt.Errorf("%w: %d", ErrInvalidPage, afterPage)
@@ -306,12 +311,20 @@ func (e *Editor) ImportPages(ctx context.Context, src []byte, srcPassword string
 		for i := range added {
 			addedRange[i] = insertAt + i
 		}
+		// Stash only the imported pages for Redo so srcCopy (up to 256 MiB) is released immediately.
+		stashIDs, stashErr := eng.StashPages(ctx, doc, addedRange)
+		var fallbackSrc []byte
+		if stashErr != nil {
+			fallbackSrc = srcCopy
+		}
+		srcCopy = nil
 		outcome := editOutcome{
 			dirtyPages: addedRange,
 			pages:      sizes,
 			oldToNew:   insertPageMap(oldCount, insertAt, added),
 		}
 		op := historyOp{
+			stashIDs: stashIDs,
 			undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
 				before := len(doc.Pages)
 				s, err := eng.DeletePages(ctx, doc, addedRange)
@@ -319,7 +332,11 @@ func (e *Editor) ImportPages(ctx context.Context, src []byte, srcPassword string
 			},
 			redo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
 				before := len(doc.Pages)
-				_, s, err := eng.ImportPages(ctx, doc, srcCopy, srcPassword, zeroSrc, insertAt)
+				if len(stashIDs) > 0 {
+					s, err := eng.RestoreStashedPages(ctx, doc, addedRange, stashIDs, false)
+					return editOutcome{dirtyPages: addedRange, pages: s, oldToNew: insertPageMap(before, insertAt, added)}, err
+				}
+				_, s, err := eng.ImportPages(ctx, doc, fallbackSrc, srcPassword, zeroSrc, insertAt)
 				return editOutcome{dirtyPages: addedRange, pages: s, oldToNew: insertPageMap(before, insertAt, added)}, err
 			},
 		}
@@ -330,8 +347,8 @@ func (e *Editor) ImportPages(ctx context.Context, src []byte, srcPassword string
 
 // FlattenPage bakes annotations and form fields on a 1-based page into static content.
 func (e *Editor) FlattenPage(ctx context.Context, page int, target FlattenTarget) error {
-	if ctx == nil {
-		ctx = context.Background()
+	if err := e.beginMutation(ctx); err != nil {
+		return err
 	}
 	idx, err := e.checkPage(page)
 	if err != nil {
@@ -360,8 +377,7 @@ func runFlattenPage(ctx context.Context, eng *engine, doc *document, idx int, fo
 		return editOutcome{}, historyOp{}, err
 	}
 	if !changed {
-		eng.DropStashedPages(doc, stashIDs)
-		stashIDs = nil
+		return editOutcome{noOp: true}, historyOp{}, nil
 	}
 	buildOutcome := func(callCtx context.Context, sel *AnnotationID) (editOutcome, error) {
 		annots, err := eng.ListAnnotations(callCtx, doc, idx)
@@ -371,6 +387,7 @@ func runFlattenPage(ctx context.Context, eng *engine, doc *document, idx int, fo
 		forms, _ := eng.ListFormFields(callCtx, doc, idx)
 		out := annotOutcome(idx, annots, sel)
 		out.formFields = map[int][]FormField{idx: convertFormFields(forms)}
+		out.invalidateText = true
 		return out, nil
 	}
 	empty := AnnotationID("")
@@ -399,58 +416,27 @@ func runFlattenPage(ctx context.Context, eng *engine, doc *document, idx int, fo
 	return outcome, op, nil
 }
 
-// ExportPages writes a new PDF containing the given 1-based pages (in the order
-// specified) to w without modifying the displayed document.
+// ExportPages writes a new standalone PDF containing the given 1-based pages
+// (in the order specified) to w without modifying the displayed document.
+// Once a non-zero request ID is returned, onDone is guaranteed to be called on
+// the UI thread (including with an error on cancellation, document switch, or close).
 func (e *Editor) ExportPages(ctx context.Context, w io.Writer, pages []int, opts SaveOptions, onDone func(error)) uint64 {
-	if err := e.checkReady(); err != nil || w == nil || len(pages) == 0 {
-		return 0
-	}
-	orig, linked, cleanup := e.linkContext(ctx)
-	if linked.Err() != nil {
-		cleanup()
+	if err := e.beginMutation(ctx); err != nil || w == nil || len(pages) == 0 {
 		return 0
 	}
 	indices := make([]int, len(pages))
 	for i, p := range pages {
 		idx := p - 1
 		if idx < 0 || idx >= len(e.v.pages) {
-			cleanup()
 			return 0
 		}
 		indices[i] = idx
 	}
-	e.commitInlineText()
-	e.resetFormFocusUI()
-	e.nextReq++
-	reqID, docID := e.nextReq, e.v.document
-	e.v.worker.submitEdit(&editJob{
-		ctx:      linked,
-		document: docID,
-		run: func(eng *engine, doc *document) {
-			defer cleanup()
-			if linked.Err() != nil || doc == nil || doc.ID != docID {
-				return
-			}
-			e.ensureWorkerHistory(docID)
-			e.flushPendingFormHistory(linked, eng, doc)
-			err := eng.ExportPages(linked, doc, w, indices, pdfium.SaveOptions{
-				Incremental: opts.Incremental,
-				Version:     opts.Version,
-			})
-			e.v.deliver(orig, func() bool {
-				if e.v.document != docID {
-					return false
-				}
-				e.err = err
-				e.v.notify()
-				if onDone != nil {
-					onDone(err)
-				}
-				return true
-			})
-		},
-	})
-	return reqID
+	return e.submitSaveOp(ctx, func(callCtx context.Context, eng *engine, doc *document, _ uint64) error {
+		return eng.ExportPages(callCtx, doc, w, indices, pdfium.SaveOptions{
+			Version: opts.Version,
+		})
+	}, onDone)
 }
 
 func (e *Editor) toZeroBasedUnique(pages []int) ([]int, error) {

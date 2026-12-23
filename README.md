@@ -7,8 +7,8 @@ MyGo PDF is a native PDF viewer and editor component you can embed in a [MyGo](h
 ![MyGo PDF on macOS showing the sample document, toolbar and outline](docs/images/viewer.png)
 
 - Continuous scrolling, pointer-centered zoom, fit modes and high-DPI rendering.
-- Page navigation, bookmarks, text search, rotation, text selection, copying and links.
-- Opt-in editing: highlights, underlines, strikeouts, sticky notes, ink strokes, rectangles, arrows, text boxes, page rotation/cropping/reordering/merging/flattening, text/image insertion, interactive AcroForm filling, unified undo/redo and saving.
+- Page navigation, bookmarks, document metadata, text search, rotation, text selection, copying and links.
+- Opt-in editing: highlights, underlines, strikeouts, sticky notes, ink strokes, lines, rectangles, circles, arrows, text boxes, interactive image/signature stamps, page rotation/cropping/reordering/merging/flattening, text/image insertion, interactive AcroForm filling, unified undo/redo and saving.
 - In-memory PDFs and local files, with password retries and accessible page content where the PDF permits it.
 
 ## Try the viewer

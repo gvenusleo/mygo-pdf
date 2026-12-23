@@ -69,6 +69,7 @@ The viewer draws the scrollable PDF and handles selection, links, the context me
 | --- | --- |
 | Page, zoom, fit and rotation | `GoToPage`, `SetZoom`, `SetFit`, `SetRotation` |
 | Bookmarks | `ReadOutline` returns an `OutlineResult` on the UI thread. Render its `Entries` in the host and pass the selected entry back to `GoToOutline`. |
+| Metadata | `ReadMetadata` reads standard `/Info` dictionary fields (`Title`, `Author`, `Subject`, `Keywords`, `Creator`, `Producer`, dates) and delivers `DocumentMetadata` on the UI thread. |
 | Search | `Find` navigates to the next or previous match. Read `State.Find` for progress and results, and call `ClearFind` to clear the highlight. |
 | External actions | Use `Options.OnLink` for validated external URLs. Use `Options.OpenExternal` and `Options.CanOpenExternal` to offer opening the original file. |
 
@@ -82,13 +83,13 @@ Set `Options.Editable: true` when creating the viewer, then obtain the UI-thread
 
 | Capability | Editor API |
 | --- | --- |
-| Interactive tools and style | `SetTool` (`ToolSelect`, `ToolHighlight`, `ToolUnderline`, `ToolStrikeout`, `ToolNote`, `ToolInk`, `ToolRect`, `ToolArrow`, `ToolTextBox`, `ToolCrop`), `ToolStyle`, `SetToolStyle`, `SelectAnnotation`, `SelectedAnnotation`, `EditingText`, `DeleteSelected` |
+| Interactive tools and style | `SetTool` (`ToolSelect`, `ToolHighlight`, `ToolUnderline`, `ToolStrikeout`, `ToolNote`, `ToolInk`, `ToolLine`, `ToolRect`, `ToolCircle`, `ToolArrow`, `ToolTextBox`, `ToolImage`, `ToolCrop`), `SetPendingImage`, `ToolStyle`, `SetToolStyle` (non-zero `Color.A` is applied verbatim), `SelectAnnotation`, `SelectedAnnotation`, `DuplicateSelected`, `EditingText`, `DeleteSelected` |
 | Annotations | `ReadAnnotations`, `HighlightSelection`, `AddAnnotation`, `UpdateAnnotation`, `DeleteAnnotation` |
 | Page operations | `RotatePages`, `CropPage`, `ApplyCrop`, `ResetCrop`, `InsertBlankPage`, `DeletePages`, `MovePages`, `ImportPages`, `FlattenPage` |
-| Content insertion | `InsertText` (use `Options.FontResolver` for CJK or custom TrueType/OpenType fonts), `InsertImage` (accepts `image.Image` or PNG/JPEG bytes, preserving transparency) |
-| Interactive forms (AcroForm) | Click and type directly in `ToolSelect` (including IME input), or use `ReadFormFields` and `SetFormField` |
-| Undo, redo and saving | `Undo`, `Redo`, `Save`, `ExportPages`, `MarkSaved` |
+| Content insertion | `InsertText` (set `Options.FontResolver` to return standalone `.ttf` bytes—not `.ttc` collections or CFF `.otf`—invoked on the worker thread), `InsertImage` (accepts `image.Image` or PNG/JPEG bytes, preserving transparency and raw JPEG data) |
+| Interactive forms (AcroForm) | Click and type directly in `ToolSelect` (supporting `Cmd/Ctrl+A/C/X/V` and IME text commits), or use `ReadFormFields` (`Index`, `ExportValue`) and `SetFormField` (`WidgetIndex` for radio groups, `SelectedIndices` for multi-select list boxes) |
+| Undo, redo and saving | `Undo`, `Redo`, `Save`, `ExportPages`, `MarkSaved(saveID)` |
 
-Track `State.HasSelection` and `State.Edit` (`Dirty`, `CanUndo`, `CanRedo`, `Tool`, `Selected`, `SelectedPage`, `HasPendingCrop`, `Revision`, `Err`) through `OnChange`. `Save` and `ExportPages` execute in FIFO order after any queued edits and stream bytes to a caller-provided `io.Writer` without mutating the loaded input source. To overwrite a local file opened with `LoadReaderAt`, write the serialized bytes to a temporary file first, detach the reader (for example by switching to `LoadBytes` with `RefreshDocument`) once the write succeeds, wait for the release channel, and atomically rename over the target; for byte-backed documents or saving to a new path, call `MarkSaved()` to preserve undo history.
+Track `State.HasSelection` and `State.Edit` (`Dirty`, `CanUndo`, `CanRedo`, `CanModify`, `CanAssemble`, `CanAnnotate`, `CanFillForms`, `Dragging`, `Tool`, `Selected`, `SelectedPage`, `HasPendingCrop`, `HasPendingImage`, `Revision`, `Err`) through `OnChange`. `Save` and `ExportPages` execute in FIFO order after any queued edits and stream bytes to a caller-provided `io.Writer` without mutating the loaded input source. Once `Save`, `ExportPages`, `ReadAnnotations`, `ReadFormFields` or `ReadMetadata` returns a non-zero request ID, its callback is guaranteed to run on the UI thread (with an error on cancellation, document switch or closure). To overwrite a local file opened with `LoadReaderAt`, stream the serialized bytes to a temporary file first, detach the reader (for example by switching to `LoadBytes` with `RefreshDocument`) once the write succeeds, wait for the release channel, and atomically rename over the target; for byte-backed documents or saving to a new path, call `MarkSaved(saveID)` with the ID returned by `Save` so concurrent edits made during saving remain marked dirty.
 
 See the [standalone example](../../examples/viewer) for a complete host with file selection, a toolbar, editing tools, bookmarks, search, atomic saving and a password prompt.

@@ -2,7 +2,6 @@ package pdf
 
 import (
 	"cmp"
-	"math"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -28,28 +27,43 @@ type inlineTextEdit struct {
 	mountDoc   uint64
 	mountPage  int
 	mountPx    float32
+	mountPad   float32
 	needsFocus bool
+	hasFocused bool
 }
 
 func (e *Editor) beginInlineTextNew(page int, r PageRect) {
 	e.commitInlineText()
 	size := e.v.layout.Geometry.Size(page)
-	if r.W < 40 {
-		r.W = 180
+	fontSize := e.style.FontSize
+	if fontSize <= 0 {
+		fontSize = 12
 	}
-	if r.H < 24 {
-		r.H = 36
+	fontSize = max(float32(6), fontSize)
+	scale := e.pageScale(page, e.v.layout.page(page))
+	if scale <= 0 {
+		scale = 1
+	}
+	minW := max(float32(40), 80/scale)
+	minH := max(float32(24), max(28/scale, fontSize*1.8+10/scale))
+	if r.W < 40 {
+		r.W = max(float32(180), minW)
+	} else if r.W < minW {
+		r.W = minW
+	}
+	if r.H < minH {
+		r.H = max(float32(36), minH)
 	}
 	if size.Width > 0 {
-		r.X = max(0, min(r.X, max(0, size.Width-r.W)))
-		r.W = min(r.W, size.Width-r.X)
+		r.W = min(r.W, max(float32(20), size.Width-4/scale))
+		r.X = max(2/scale, min(r.X, max(2/scale, size.Width-r.W-2/scale)))
 	}
 	if size.Height > 0 {
-		r.Y = max(0, min(r.Y, max(0, size.Height-r.H)))
-		r.H = min(r.H, size.Height-r.Y)
+		r.H = min(r.H, max(float32(20), size.Height-4/scale))
+		r.Y = max(2/scale, min(r.Y, max(2/scale, size.Height-r.H-2/scale)))
 	}
 	e.tool = ToolSelect
-	e.selected = ""
+	e.setSelected("", -1)
 	e.inlineEdit = inlineTextEdit{
 		active:     true,
 		page:       page,
@@ -57,7 +71,7 @@ func (e *Editor) beginInlineTextNew(page int, r PageRect) {
 		color:      e.effectiveColor(ToolTextBox),
 		fillColor:  e.style.FillColor,
 		hasFill:    e.style.HasFill,
-		fontSize:   max(float32(12), e.style.FontSize),
+		fontSize:   fontSize,
 		fontFamily: e.style.FontFamily,
 		signal:     ui.NewSignal(""),
 		needsFocus: true,
@@ -74,9 +88,9 @@ func (e *Editor) beginInlineTextEdit(page int, a Annotation) {
 	}
 	fontSize := a.FontSize
 	if fontSize <= 0 {
-		fontSize = max(float32(12), e.style.FontSize)
+		fontSize = max(float32(6), cmp.Or(e.style.FontSize, float32(12)))
 	}
-	e.selected = a.ID
+	e.setSelected(a.ID, page)
 	e.inlineEdit = inlineTextEdit{
 		active:     true,
 		page:       page,
@@ -108,7 +122,7 @@ func (e *Editor) beginInlineNoteNew(page int, pt PagePoint) {
 		r.Y = max(0, min(r.Y, max(0, size.Height-r.H)))
 	}
 	e.tool = ToolSelect
-	e.selected = ""
+	e.setSelected("", -1)
 	e.inlineEdit = inlineTextEdit{
 		active:     true,
 		isNote:     true,
@@ -129,7 +143,7 @@ func (e *Editor) beginInlineNoteEdit(page int, a Annotation) {
 	if color.A == 0 {
 		color = e.effectiveColor(ToolNote)
 	}
-	e.selected = a.ID
+	e.setSelected(a.ID, page)
 	e.inlineEdit = inlineTextEdit{
 		active:     true,
 		isNote:     true,
@@ -171,7 +185,7 @@ func (e *Editor) commitInlineText() {
 		e.commitInlineNote(st, text)
 		return
 	}
-	rect := expandedTextBoxRect(st.rect, text, st.fontSize)
+	rect := expandedTextBoxRect(st.rect, text, st.fontSize, e.v.layout.Geometry.Size(st.page))
 	if st.annotID == "" {
 		if strings.TrimSpace(text) != "" {
 			spec := AnnotationSpec{
@@ -193,8 +207,7 @@ func (e *Editor) commitInlineText() {
 		if rect != st.rect {
 			patch.Rect = &rect
 		}
-		e.pendingOverlay = pendingOverlay{
-			active:  true,
+		e.addPendingOverlay(pendingOverlay{
 			page:    st.page,
 			annotID: st.annotID,
 			annot: Annotation{
@@ -202,9 +215,12 @@ func (e *Editor) commitInlineText() {
 				Rect: rect, Color: st.color, FillColor: st.fillColor, HasFill: st.hasFill,
 				FontSize: st.fontSize, FontFamily: st.fontFamily, Contents: text,
 			},
-			targetRev: e.v.pageRevision(st.page) + 1,
+			targetRev: e.bumpPendingTargetRev(st.page),
+		})
+		if err := e.UpdateAnnotation(e.v.docContext, st.page+1, st.annotID, patch); err != nil {
+			e.removePendingOverlay(st.page, st.annotID)
+			e.dragBase = dragBaseFrame{}
 		}
-		_ = e.UpdateAnnotation(e.v.docContext, st.page+1, st.annotID, patch)
 	} else {
 		e.dragBase = dragBaseFrame{}
 	}
@@ -229,18 +245,54 @@ func (e *Editor) commitInlineNote(st inlineTextEdit, text string) {
 	e.v.redraw()
 }
 
+const inlineTextBorder = float32(1.5)
+
+func (e *Editor) inlineFontPx(page int, pageBounds ui.Rect) float32 {
+	if e.inlineEdit.isNote {
+		return 12
+	}
+	return max(float32(4), e.inlineEdit.fontSize*e.pageScale(page, pageBounds))
+}
+
+func (e *Editor) inlinePadPx(page int, pageBounds ui.Rect) float32 {
+	if e.inlineEdit.isNote {
+		return 6
+	}
+	// Mirror PDFium's 4pt FreeText padding scaled to DIPs so text inside the inline
+	// TextArea starts at the exact same pixel position as the committed PDF annotation.
+	return 4 * e.pageScale(page, pageBounds)
+}
+
+// inlineEditorBounds returns the exact placed bounds of the active inline
+// TextArea in page-node local coordinates. For TextBox annotations it outsets
+// by inlineTextBorder so the inner padding edge matches st.rect 1:1.
 func (e *Editor) inlineEditorBounds(page int, pageBounds ui.Rect) ui.Rect {
-	if !e.inlineEdit.isNote {
-		return e.v.pageToViewRect(page, e.inlineEdit.rect, pageBounds)
+	if e.inlineEdit.isNote {
+		anchor := e.v.pageToViewRect(page, e.inlineEdit.rect, pageBounds)
+		const popW, popH = float32(210), float32(84)
+		w := min(popW, max(float32(80), pageBounds.W-8))
+		h := min(popH, max(float32(48), pageBounds.H-8))
+		return placeAdjacentPopover(anchor, pageBounds, w, h)
 	}
-	anchor := e.v.pageToViewRect(page, e.inlineEdit.rect, pageBounds)
-	const popW, popH = float32(210), float32(84)
+	vr := e.v.pageToViewRect(page, e.inlineEdit.rect, pageBounds)
+	fontPx := e.inlineFontPx(page, pageBounds)
+	minH := max(float32(24), fontPx*1.5+2*e.inlinePadPx(page, pageBounds))
+	x := vr.X - inlineTextBorder
+	y := vr.Y - inlineTextBorder
+	availW := max(float32(40), pageBounds.X+pageBounds.W-x)
+	availH := max(float32(24), pageBounds.Y+pageBounds.H-y)
+	w := min(max(vr.W+2*inlineTextBorder, min(float32(80), availW)), availW)
+	h := min(max(vr.H+2*inlineTextBorder, min(minH+2*inlineTextBorder, availH)), availH)
+	return ui.Rect{X: x, Y: y, W: w, H: h}
+}
+
+func placeAdjacentPopover(anchor, bounds ui.Rect, w, h float32) ui.Rect {
 	x := anchor.X + anchor.W + 6
-	if x+popW > pageBounds.W-4 {
-		x = max(4, anchor.X-popW-6)
+	if x+w > bounds.X+bounds.W-4 {
+		x = max(bounds.X+4, anchor.X-w-6)
 	}
-	y := max(4, min(anchor.Y, pageBounds.H-popH-4))
-	return ui.Rect{X: x, Y: y, W: min(popW, max(80, pageBounds.W-8)), H: popH}
+	y := max(bounds.Y+4, min(anchor.Y, bounds.Y+bounds.H-h-4))
+	return ui.Rect{X: x, Y: y, W: w, H: h}
 }
 
 func (e *Editor) detachInlineTextEl() {
@@ -273,25 +325,24 @@ func (e *Editor) reconcileInlineTextEditor(doc uint64, first, last int) {
 	if r.W <= 0 || r.H <= 0 {
 		return
 	}
-	fontPx := max(float32(10), e.inlineEdit.fontSize*e.pageScale(page, r))
-	if e.inlineEdit.isNote {
-		fontPx = 12
-	}
+	localBounds := ui.Rect{W: r.W, H: r.H}
+	fontPx := e.inlineFontPx(page, localBounds)
+	padPx := e.inlinePadPx(page, localBounds)
 
 	needsRemount := e.inlineEdit.el == nil || !e.inlineEdit.el.Valid() ||
-		e.inlineEdit.mountDoc != doc || e.inlineEdit.mountPage != page ||
-		math.Abs(float64(e.inlineEdit.mountPx-fontPx)) > 0.5
+		e.inlineEdit.mountDoc != doc || e.inlineEdit.mountPage != page
 	if needsRemount {
-		wasFocused := e.inlineEdit.el != nil && e.inlineEdit.el.Valid() && e.inlineEdit.el.Focused()
 		e.detachInlineTextEl()
-		e.mountInlineTextEl(node, doc, page, fontPx)
-		if wasFocused {
-			e.inlineEdit.needsFocus = true
-		}
+		e.mountInlineTextEl(node, doc, page, fontPx, padPx)
+	} else if e.inlineEdit.mountPx != fontPx || e.inlineEdit.mountPad != padPx {
+		// Update font size and padding directly on the retained element so resize/zoom
+		// never destroys and remounts the TextArea (preserving IME composition and caret).
+		e.inlineEdit.el.Style(s.FontSize(fontPx), s.Padding(padPx))
+		e.inlineEdit.mountPx = fontPx
+		e.inlineEdit.mountPad = padPx
 	}
-	vr := e.inlineEditorBounds(page, ui.Rect{W: r.W, H: r.H})
-	minH := max(float32(28), fontPx*1.8+10)
-	e.inlineEdit.el.Place(vr.X, vr.Y, max(float32(80), vr.W), max(minH, vr.H))
+	vr := e.inlineEditorBounds(page, localBounds)
+	e.inlineEdit.el.Place(vr.X, vr.Y, vr.W, vr.H)
 	if e.inlineEdit.needsFocus {
 		e.inlineEdit.needsFocus = false
 		e.inlineEdit.el.Focus()
@@ -302,7 +353,7 @@ func (e *Editor) reconcileInlineTextEditor(doc uint64, first, last int) {
 	}
 }
 
-func (e *Editor) mountInlineTextEl(node *pageNode, doc uint64, page int, fontPx float32) {
+func (e *Editor) mountInlineTextEl(node *pageNode, doc uint64, page int, fontPx, padPx float32) {
 	labels := e.v.options.Labels
 	bg := s.Palette.Surface
 	textColor := rgbaToStyleColor(e.inlineEdit.color)
@@ -317,7 +368,8 @@ func (e *Editor) mountInlineTextEl(node *pageNode, doc uint64, page int, fontPx 
 		bg = rgbaToStyleColor(e.inlineEdit.fillColor)
 	}
 	node.el.Children(func() {
-		ta := ui.TextArea(e.inlineEdit.signal).
+		var ta *ui.TextAreaElement
+		ta = ui.TextArea(e.inlineEdit.signal).
 			Placeholder(placeholder).
 			OnSubmit(e.commitInlineText)
 		ta.Label(label).
@@ -325,23 +377,64 @@ func (e *Editor) mountInlineTextEl(node *pageNode, doc uint64, page int, fontPx 
 				s.Background(bg),
 				s.TextColor(textColor),
 				s.FontSize(fontPx),
-				s.Padding(6),
-				s.BorderWidth(1.5),
+				s.LineHeight(1.25),
+				s.Padding(padPx),
+				s.BorderWidth(inlineTextBorder),
 				s.BorderColor(s.Palette.Accent),
 				s.Radius(4),
 			).
+			OnFocus(func(focused bool) {
+				if !e.inlineEdit.active || e.inlineEdit.el != ta {
+					return
+				}
+				if focused {
+					e.inlineEdit.hasFocused = true
+				} else if e.inlineEdit.hasFocused {
+					e.commitInlineText()
+				}
+			}).
 			OnShortcut(0, ui.KeyEscape, e.cancelInlineText)
 		e.inlineEdit.el = ta
 	})
 	e.inlineEdit.mountDoc = doc
 	e.inlineEdit.mountPage = page
 	e.inlineEdit.mountPx = fontPx
+	e.inlineEdit.mountPad = padPx
+	e.inlineEdit.hasFocused = false
 }
 
-func expandedTextBoxRect(r PageRect, text string, fontSize float32) PageRect {
-	lines := strings.Count(text, "\n") + 1
-	needH := float32(lines)*fontSize*1.25 + 10
+func expandedTextBoxRect(r PageRect, text string, fontSize float32, pageSize pageSize) PageRect {
+	if fontSize <= 0 {
+		fontSize = 12
+	}
+	availW := max(fontSize, r.W-8)
+	lines := 0
+	for para := range strings.SplitSeq(text, "\n") {
+		if para == "" {
+			lines++
+			continue
+		}
+		var lineW float32
+		paraLines := 1
+		for _, ch := range para {
+			adv := fontSize * 0.56
+			if ch >= 0x80 {
+				adv = fontSize
+			}
+			if lineW > 0 && lineW+adv > availW {
+				paraLines++
+				lineW = adv
+			} else {
+				lineW += adv
+			}
+		}
+		lines += paraLines
+	}
+	needH := float32(max(1, lines))*fontSize*1.25 + 8
 	if needH > r.H {
+		if pageSize.Height > 0 {
+			needH = min(needH, max(r.H, pageSize.Height-r.Y))
+		}
 		r.H = needH
 	}
 	return r

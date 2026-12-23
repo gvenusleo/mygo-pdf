@@ -1,6 +1,7 @@
 package pdf
 
 import (
+	"image"
 	"math"
 	"slices"
 
@@ -14,6 +15,7 @@ const (
 	dragNone dragMode = iota
 	dragInk
 	dragShape
+	dragImage
 	dragCropNew
 	dragCropMove
 	dragCropResize
@@ -58,24 +60,31 @@ type editDragState struct {
 	handle       resizeHandle
 }
 
-// pendingOverlay keeps a live vector preview on screen after creating, moving,
-// or reshaping an annotation until the updated PDFium page raster arrives.
+// pendingOverlay keeps a live vector or bitmap preview on screen after creating,
+// moving, or reshaping an annotation until the updated PDFium raster arrives.
 type pendingOverlay struct {
-	active    bool
 	page      int
 	annotID   AnnotationID
 	annot     Annotation
+	bitmap    *ui.Bitmap
 	targetRev uint64
 }
 
-// dragBaseFrame holds a temporary page bitmap rendered with the moved/edited
-// annotation hidden so the original position disappears while dragging/editing.
+// dragBaseFrame holds a temporary page bitmap (or per-tile patch in tile mode)
+// rendered with the moved/edited annotation hidden so the original position
+// disappears cleanly without blurring or shifting surrounding content.
 type dragBaseFrame struct {
-	doc     uint64
-	page    int
-	annotID AnnotationID
-	reqID   uint64
-	frame   *pageFrame
+	doc      uint64
+	page     int
+	annotID  AnnotationID
+	reqID    uint64
+	frame    *pageFrame
+	tileSize image.Point
+	tiles    map[image.Rectangle]*pageFrame
+}
+
+func (b *dragBaseFrame) ready() bool {
+	return b != nil && (b.frame != nil || len(b.tiles) > 0)
 }
 
 // pendingCropBox holds an adjustable crop rectangle in ToolCrop until confirmed.
@@ -89,13 +98,15 @@ func isCropDrag(m dragMode) bool {
 	return m == dragCropNew || m == dragCropMove || m == dragCropResize
 }
 
+func hasReleaseCoords(ev ui.PointerEvent) bool {
+	return ev.Window != (ui.Point{}) || ev.X != 0 || ev.Y != 0
+}
+
 func (e *Editor) onKey(ev ui.KeyEvent) bool {
 	if e.v.document == 0 {
 		return false
 	}
 	if e.inlineEdit.active {
-		// While an inline TextArea is active, intercept only Escape (so ancestor
-		// OnKey cancels cleanly without first deselecting or leaking Cmd+Y/Ctrl+Z).
 		if ev.Key == ui.KeyEscape && ev.Mods == 0 {
 			e.cancelInlineText()
 			return true
@@ -172,9 +183,10 @@ func (e *Editor) handlePlainEditKey(ev ui.KeyEvent) bool {
 			e.v.redraw()
 			return true
 		}
-		if e.drag.active || e.selected != "" || e.tool != ToolSelect {
+		if e.drag.active || e.selected != "" || e.tool != ToolSelect || e.pendingImage != nil {
 			e.clearTransientState(false)
-			e.selected = ""
+			e.setSelected("", -1)
+			e.pendingImage = nil
 			e.tool = ToolSelect
 			e.overlayRev++
 			e.v.redraw()
@@ -222,16 +234,42 @@ func (e *Editor) handleNudgeKey(ev ui.KeyEvent) bool {
 	}
 	dx, dy := rotateDelta(vx, vy, -e.v.rotation)
 	page := a.Page - 1
-	nextRect := clampRectToPage(e.v.layout.Geometry.Size(page), PageRect{
-		X: a.Rect.X + dx, Y: a.Rect.Y + dy, W: a.Rect.W, H: a.Rect.H,
-	})
-	if nextRect == a.Rect {
+	sz := e.v.layout.Geometry.Size(page)
+	padded := isLineKind(a.Kind) || a.Kind == AnnotationInk
+	nextRect, dx, dy := clampMovedRect(sz, a.Rect, dx, dy, padded)
+	if dx == 0 && dy == 0 {
 		return true
 	}
-	e.commitMovedAnnotation(page, a, nextRect, nextRect.X-a.Rect.X, nextRect.Y-a.Rect.Y)
+	e.commitMovedAnnotation(page, a, nextRect, dx, dy)
 	e.overlayRev++
-	e.v.redraw()
+	e.v.repaintPageOverlay(page)
 	return true
+}
+
+func clampMovedRect(sz pageSize, orig PageRect, dx, dy float32, padded bool) (PageRect, float32, float32) {
+	if padded {
+		// Clamp only the applied delta so padded line/arrow/ink bounding boxes near
+		// page edges do not jump sideways when nudged or dragged.
+		if sz.Width > 0 {
+			if orig.X+dx < -20 {
+				dx = -20 - orig.X
+			} else if orig.X+orig.W+dx > sz.Width+20 {
+				dx = sz.Width + 20 - (orig.X + orig.W)
+			}
+		}
+		if sz.Height > 0 {
+			if orig.Y+dy < -20 {
+				dy = -20 - orig.Y
+			} else if orig.Y+orig.H+dy > sz.Height+20 {
+				dy = sz.Height + 20 - (orig.Y + orig.H)
+			}
+		}
+		return PageRect{X: orig.X + dx, Y: orig.Y + dy, W: orig.W, H: orig.H}, dx, dy
+	}
+	next := clampRectToPage(sz, PageRect{
+		X: orig.X + dx, Y: orig.Y + dy, W: orig.W, H: orig.H,
+	})
+	return next, next.X - orig.X, next.Y - orig.Y
 }
 
 func (e *Editor) onPagePointer(page int, ev ui.PointerEvent) bool {
@@ -247,7 +285,6 @@ func (e *Editor) onPagePointer(page int, ev ui.PointerEvent) bool {
 			localBounds := ui.Rect{W: bounds.W, H: bounds.H}
 			clickPt := ui.Point{X: ev.X, Y: ev.Y}
 			if e.inlineEdit.isNote && e.v.pageToViewRect(page, e.inlineEdit.rect, localBounds).Contains(clickPt) {
-				// Clicking the active note's own anchor icon (including double-click) keeps it open.
 				return true
 			}
 			if e.inlineEditorBounds(page, localBounds).Contains(clickPt) {
@@ -268,8 +305,10 @@ func (e *Editor) onPagePointer(page int, ev ui.PointerEvent) bool {
 		return e.onNotePointer(page, ev, bounds)
 	case ToolInk:
 		return e.onInkPointer(page, ev, bounds)
-	case ToolRect, ToolArrow, ToolTextBox:
+	case ToolRect, ToolCircle, ToolLine, ToolArrow, ToolTextBox:
 		return e.onShapePointer(page, ev, bounds)
+	case ToolImage:
+		return e.onImagePointer(page, ev, bounds)
 	case ToolCrop:
 		return e.onCropPointer(page, ev, bounds)
 	default:
@@ -281,10 +320,11 @@ func (e *Editor) cancelActiveDrag() bool {
 	if !e.drag.active {
 		return false
 	}
+	page := e.drag.page
 	e.drag = editDragState{}
 	e.dragBase = dragBaseFrame{}
 	e.overlayRev++
-	e.v.redraw()
+	e.v.repaintPageOverlay(page)
 	return true
 }
 
@@ -312,9 +352,9 @@ func (e *Editor) onSelectPress(page int, ev ui.PointerEvent, pt PagePoint, tol f
 	if ev.Button == 1 {
 		if !e.drag.active {
 			if hit, ok := e.hitAnnotation(page, pt, tol); ok {
-				e.selected = hit.ID
+				e.setSelected(hit.ID, page)
 				e.overlayRev++
-				e.v.redraw()
+				e.v.repaintPageOverlay(page)
 			}
 		}
 		return false
@@ -322,24 +362,23 @@ func (e *Editor) onSelectPress(page int, ev ui.PointerEvent, pt PagePoint, tol f
 	if ev.Button != 0 {
 		return false
 	}
-	e.pendingOverlay = pendingOverlay{}
 	e.dragBase = dragBaseFrame{}
 	if ev.Clicks < 2 && e.tryStartSelectedHandleDrag(page, pt, tol) {
 		return true
 	}
-	if hit, ok := e.hitAnnotation(page, pt, tol); ok {
-		if isTextMarkupKind(hit.Kind) {
-			// Leave text markups to native text-selection drags; a plain click
-			// without drag selects the markup in onSelectClick.
-			return false
-		}
+	// Check non-markup annotations first so a highlight sitting above a note, shape,
+	// or form field never blocks clicking the underlying control.
+	if hit, ok := e.hitAnnotationFilter(page, pt, tol, true); ok {
 		return e.handleAnnotHitPress(page, ev, pt, hit)
 	}
-	if _, ok := e.hitFormField(page, pt); ok {
-		e.selected = ""
+	if f, ok := e.hitFormField(page, pt); ok {
+		e.setSelected("", -1)
 		e.v.hasSelection = false
 		e.formFocusedPage = page
 		e.formPointerDown = true
+		// Optimistically mark text focus so immediate keystrokes are not dropped or
+		// misrouted to zoom shortcuts before the worker round-trip completes.
+		e.formTextFocused = f.Type == FormFieldTextField || f.Type == FormFieldComboBox
 		if e.v.scrollEl.Valid() {
 			e.v.scrollEl.Focus()
 		}
@@ -350,7 +389,7 @@ func (e *Editor) onSelectPress(page int, ev ui.PointerEvent, pt PagePoint, tol f
 		e.blurFormFocus()
 	}
 	if e.selected != "" {
-		e.selected = ""
+		e.setSelected("", -1)
 		e.overlayRev++
 		e.v.redraw()
 	}
@@ -365,7 +404,7 @@ func (e *Editor) tryStartSelectedHandleDrag(page int, pt PagePoint, tol float32)
 	if !ok || a.Page != page+1 {
 		return false
 	}
-	if a.Kind == AnnotationArrow {
+	if isLineKind(a.Kind) {
 		if h := hitArrowHandle(a, pt, tol); h != handleNone {
 			e.drag = editDragState{
 				active: true, moved: true, mode: dragArrowEnd, page: page,
@@ -375,7 +414,7 @@ func (e *Editor) tryStartSelectedHandleDrag(page int, pt PagePoint, tol float32)
 			}
 			e.requestDragBase(page, a.ID)
 			e.overlayRev++
-			e.v.redraw()
+			e.v.repaintPageOverlay(page)
 			return true
 		}
 		return false
@@ -391,7 +430,7 @@ func (e *Editor) tryStartSelectedHandleDrag(page int, pt PagePoint, tol float32)
 		}
 		e.requestDragBase(page, a.ID)
 		e.overlayRev++
-		e.v.redraw()
+		e.v.repaintPageOverlay(page)
 		return true
 	}
 	return false
@@ -403,7 +442,7 @@ func (e *Editor) handleAnnotHitPress(page int, ev ui.PointerEvent, pt PagePoint,
 		e.beginInlineTextEdit(page, hit)
 		return true
 	}
-	e.selected = hit.ID
+	e.setSelected(hit.ID, page)
 	e.v.hasSelection = false
 	if annotMovable(hit.Kind) {
 		e.drag = editDragState{
@@ -438,7 +477,7 @@ func (e *Editor) onSelectMove(page int, ev ui.PointerEvent, pt PagePoint, bounds
 	}
 	e.applyDragPoint(page, &e.drag, pt, ev.Mods&ui.Shift != 0)
 	e.overlayRev++
-	e.v.redraw()
+	e.v.repaintPageOverlay(page)
 	return true
 }
 
@@ -464,7 +503,7 @@ func (e *Editor) onSelectRelease(page int, ev ui.PointerEvent, pt PagePoint) boo
 		e.v.redraw()
 		return true
 	}
-	if ev.Window != (ui.Point{}) {
+	if hasReleaseCoords(ev) {
 		e.applyDragPoint(page, &drag, pt, ev.Mods&ui.Shift != 0)
 	}
 	e.commitSelectDrag(page, drag)
@@ -473,17 +512,19 @@ func (e *Editor) onSelectRelease(page int, ev ui.PointerEvent, pt PagePoint) boo
 }
 
 func (e *Editor) applyDragPoint(page int, drag *editDragState, pt PagePoint, shift bool) {
+	sz := e.v.layout.Geometry.Size(page)
 	switch drag.mode {
 	case dragMoveAnnot:
 		dx, dy := pt.X-drag.start.X, pt.Y-drag.start.Y
-		drag.preview = clampRectToPage(e.v.layout.Geometry.Size(page), PageRect{
-			X: drag.origRect.X + dx, Y: drag.origRect.Y + dy,
-			W: drag.origRect.W, H: drag.origRect.H,
-		})
+		padded := false
+		if a, ok := e.findCachedAnnot(drag.annotID); ok {
+			padded = isLineKind(a.Kind) || a.Kind == AnnotationInk
+		}
+		drag.preview, _, _ = clampMovedRect(sz, drag.origRect, dx, dy, padded)
 	case dragResizeAnnot:
 		clamped := e.clampToPage(page, pt)
 		if shift {
-			drag.preview = applyResizeHandleProportional(drag.origRect, drag.handle, clamped)
+			drag.preview = applyResizeHandleProportional(drag.origRect, drag.handle, clamped, sz)
 		} else {
 			drag.preview = applyResizeHandle(drag.origRect, drag.handle, clamped)
 		}
@@ -515,12 +556,16 @@ func (e *Editor) commitSelectDrag(page int, drag editDragState) {
 			return
 		}
 		sPt, ePt := drag.previewStart, drag.previewEnd
-		r := arrowBoundingRect(sPt, ePt, a.StrokeWidth)
+		r := lineBoundingRect(sPt, ePt, a.StrokeWidth, a.Kind == AnnotationArrow)
 		next := a
 		next.LineStart, next.LineEnd, next.Rect = sPt, ePt, r
 		e.updateCachedAnnot(page, next)
-		e.pendingOverlay = pendingOverlay{active: true, page: page, annotID: a.ID, annot: next, targetRev: e.v.pageRevision(page) + 1}
-		_ = e.UpdateAnnotation(e.v.docContext, page+1, a.ID, AnnotationPatch{Rect: &r, LineStart: &sPt, LineEnd: &ePt})
+		e.addPendingOverlay(pendingOverlay{page: page, annotID: a.ID, annot: next, targetRev: e.bumpPendingTargetRev(page)})
+		if err := e.UpdateAnnotation(e.v.docContext, page+1, a.ID, AnnotationPatch{Rect: &r, LineStart: &sPt, LineEnd: &ePt}); err != nil {
+			e.removePendingOverlay(page, a.ID)
+			e.dragBase = dragBaseFrame{}
+			e.updateCachedAnnot(page, a)
+		}
 		return
 	}
 	if drag.preview == drag.origRect {
@@ -536,7 +581,7 @@ func (e *Editor) commitMovedAnnotation(page int, a Annotation, newRect PageRect,
 	patch := AnnotationPatch{Rect: &r}
 	next := a
 	next.Rect = r
-	if a.Kind == AnnotationArrow {
+	if isLineKind(a.Kind) {
 		ns := PagePoint{X: a.LineStart.X + dx, Y: a.LineStart.Y + dy}
 		ne := PagePoint{X: a.LineEnd.X + dx, Y: a.LineEnd.Y + dy}
 		patch.LineStart, patch.LineEnd = &ns, &ne
@@ -546,13 +591,16 @@ func (e *Editor) commitMovedAnnotation(page int, a Annotation, newRect PageRect,
 		patch.Strokes = &shifted
 		next.Strokes = shifted
 	}
-	// Update UI cache optimistically so rapid arrow-key nudges accumulate cleanly.
 	e.updateCachedAnnot(page, next)
-	e.pendingOverlay = pendingOverlay{active: true, page: page, annotID: a.ID, annot: next, targetRev: e.v.pageRevision(page) + 1}
-	if e.dragBase.frame == nil || e.dragBase.annotID != a.ID {
+	e.addPendingOverlay(pendingOverlay{page: page, annotID: a.ID, annot: next, targetRev: e.bumpPendingTargetRev(page)})
+	if !e.dragBase.ready() || e.dragBase.annotID != a.ID {
 		e.requestDragBase(page, a.ID)
 	}
-	_ = e.UpdateAnnotation(e.v.docContext, page+1, a.ID, patch)
+	if err := e.UpdateAnnotation(e.v.docContext, page+1, a.ID, patch); err != nil {
+		e.removePendingOverlay(page, a.ID)
+		e.dragBase = dragBaseFrame{}
+		e.updateCachedAnnot(page, a)
+	}
 }
 
 func (e *Editor) updateCachedAnnot(page int, updated Annotation) {
@@ -601,7 +649,7 @@ func (e *Editor) onInkPointer(page int, ev ui.PointerEvent, bounds ui.Rect) bool
 		}
 		e.drag = editDragState{active: true, mode: dragInk, page: page, start: pt, current: pt, points: []PagePoint{pt}}
 		e.overlayRev++
-		e.v.redraw()
+		e.v.repaintPageOverlay(page)
 		return true
 	case ui.PointerMove:
 		if !e.drag.active || e.drag.mode != dragInk || e.drag.page != page {
@@ -611,14 +659,14 @@ func (e *Editor) onInkPointer(page int, ev ui.PointerEvent, bounds ui.Rect) bool
 			e.drag.points = append(e.drag.points, pt)
 			e.drag.current = pt
 			e.overlayRev++
-			e.v.redraw()
+			e.v.repaintPageOverlay(page)
 		}
 		return true
 	case ui.PointerRelease:
 		if !e.drag.active || e.drag.mode != dragInk || e.drag.page != page {
 			return false
 		}
-		if ev.Window != (ui.Point{}) {
+		if hasReleaseCoords(ev) {
 			if last := e.drag.points[len(e.drag.points)-1]; math.Hypot(float64(pt.X-last.X), float64(pt.Y-last.Y)) >= 0.5 {
 				e.drag.points = append(e.drag.points, pt)
 			}
@@ -654,7 +702,7 @@ func (e *Editor) onShapePointer(page int, ev ui.PointerEvent, bounds ui.Rect) bo
 		}
 		e.drag = editDragState{active: true, mode: dragShape, page: page, start: pt, current: pt}
 		e.overlayRev++
-		e.v.redraw()
+		e.v.repaintPageOverlay(page)
 		return true
 	case ui.PointerMove:
 		if !e.drag.active || e.drag.mode != dragShape || e.drag.page != page {
@@ -666,14 +714,14 @@ func (e *Editor) onShapePointer(page int, ev ui.PointerEvent, bounds ui.Rect) bo
 		e.drag.current = pt
 		e.drag.preview = rectFromPoints(e.drag.start, pt)
 		e.overlayRev++
-		e.v.redraw()
+		e.v.repaintPageOverlay(page)
 		return true
 	case ui.PointerRelease:
 		if !e.drag.active || e.drag.mode != dragShape || e.drag.page != page {
 			return false
 		}
 		drag := e.drag
-		if ev.Window != (ui.Point{}) {
+		if hasReleaseCoords(ev) {
 			if ev.Mods&ui.Shift != 0 {
 				pt = e.clampToPage(page, snapShapePoint(e.tool, drag.start, pt))
 			}
@@ -707,6 +755,30 @@ func (e *Editor) commitShapeDrag(page int, drag editDragState) {
 		if id, err := e.AddAnnotation(e.v.docContext, page+1, spec); err == nil {
 			e.armPendingCreate(page, id, spec)
 		}
+	case ToolCircle:
+		if r.W < 4 || r.H < 4 {
+			return
+		}
+		spec := AnnotationSpec{
+			Kind: AnnotationCircle, Rect: r, Color: color,
+			FillColor: e.style.FillColor, HasFill: e.style.HasFill,
+			StrokeWidth: max(float32(1), e.style.StrokeWidth),
+		}
+		if id, err := e.AddAnnotation(e.v.docContext, page+1, spec); err == nil {
+			e.armPendingCreate(page, id, spec)
+		}
+	case ToolLine:
+		if math.Hypot(float64(drag.current.X-drag.start.X), float64(drag.current.Y-drag.start.Y)) < 4 {
+			return
+		}
+		spec := AnnotationSpec{
+			Kind: AnnotationLine, Color: color,
+			StrokeWidth: max(float32(1.5), e.style.StrokeWidth),
+			LineStart:   drag.start, LineEnd: drag.current,
+		}
+		if id, err := e.AddAnnotation(e.v.docContext, page+1, spec); err == nil {
+			e.armPendingCreate(page, id, spec)
+		}
 	case ToolArrow:
 		if math.Hypot(float64(drag.current.X-drag.start.X), float64(drag.current.Y-drag.start.Y)) < 6 {
 			return
@@ -724,6 +796,105 @@ func (e *Editor) commitShapeDrag(page int, drag editDragState) {
 	}
 }
 
+func (e *Editor) onImagePointer(page int, ev ui.PointerEvent, bounds ui.Rect) bool {
+	if e.pendingImage == nil {
+		return false
+	}
+	pt := e.clampToPage(page, e.v.viewToPagePoint(page, ev.X, ev.Y, bounds))
+	switch ev.Kind {
+	case ui.PointerPress:
+		if ev.Button != 0 {
+			return false
+		}
+		e.drag = editDragState{active: true, mode: dragImage, page: page, start: pt, current: pt}
+		e.overlayRev++
+		e.v.repaintPageOverlay(page)
+		return true
+	case ui.PointerMove:
+		if !e.drag.active || e.drag.mode != dragImage || e.drag.page != page {
+			return false
+		}
+		e.drag.current = pt
+		e.drag.preview = e.imageDragRect(page, e.drag.start, pt, ev.Mods&ui.Shift != 0)
+		e.overlayRev++
+		e.v.repaintPageOverlay(page)
+		return true
+	case ui.PointerRelease:
+		if !e.drag.active || e.drag.mode != dragImage || e.drag.page != page {
+			return false
+		}
+		drag := e.drag
+		if hasReleaseCoords(ev) {
+			drag.current = pt
+			drag.preview = e.imageDragRect(page, drag.start, pt, ev.Mods&ui.Shift != 0)
+		}
+		e.drag = editDragState{}
+		e.overlayRev++
+		r := drag.preview
+		if r.W < 8 || r.H < 8 {
+			r = e.defaultImageRect(page, drag.start)
+		}
+		pending := e.pendingImage
+		spec := AnnotationSpec{
+			Kind:      AnnotationImage,
+			Rect:      r,
+			Image:     pending.img,
+			ImageData: pending.rawData,
+		}
+		if id, err := e.AddAnnotation(e.v.docContext, page+1, spec); err == nil {
+			e.armPendingCreate(page, id, spec)
+			e.setSelected(id, page)
+		}
+		e.pendingImage = nil
+		e.tool = ToolSelect
+		e.v.redraw()
+		return true
+	case ui.PointerCancel:
+		return e.cancelActiveDrag()
+	}
+	return false
+}
+
+func (e *Editor) imageDragRect(page int, start, pt PagePoint, preserveRatio bool) PageRect {
+	r := rectFromPoints(start, pt)
+	if !preserveRatio || e.pendingImage == nil || e.pendingImage.height <= 0 {
+		return r
+	}
+	ratio := float32(e.pendingImage.width) / float32(e.pendingImage.height)
+	if r.W/max(float32(1), r.H) > ratio {
+		r.W = r.H * ratio
+	} else {
+		r.H = r.W / ratio
+	}
+	if pt.X < start.X {
+		r.X = start.X - r.W
+	} else {
+		r.X = start.X
+	}
+	if pt.Y < start.Y {
+		r.Y = start.Y - r.H
+	} else {
+		r.Y = start.Y
+	}
+	return clampRectToPage(e.v.layout.Geometry.Size(page), r)
+}
+
+func (e *Editor) defaultImageRect(page int, center PagePoint) PageRect {
+	sz := e.v.layout.Geometry.Size(page)
+	w := float32(180)
+	h := float32(120)
+	if e.pendingImage != nil && e.pendingImage.width > 0 && e.pendingImage.height > 0 {
+		ratio := float32(e.pendingImage.width) / float32(e.pendingImage.height)
+		w = min(float32(e.pendingImage.width), max(float32(80), sz.Width*0.35))
+		h = w / ratio
+		if sz.Height > 0 && h > sz.Height*0.35 {
+			h = sz.Height * 0.35
+			w = h * ratio
+		}
+	}
+	return clampRectToPage(sz, PageRect{X: center.X - w/2, Y: center.Y - h/2, W: w, H: h})
+}
+
 func (e *Editor) onCropPointer(page int, ev ui.PointerEvent, bounds ui.Rect) bool {
 	pt := e.clampToPage(page, e.v.viewToPagePoint(page, ev.X, ev.Y, bounds))
 	switch ev.Kind {
@@ -738,13 +909,13 @@ func (e *Editor) onCropPointer(page int, ev ui.PointerEvent, bounds ui.Rect) boo
 		}
 		e.updateCropDrag(page, pt)
 		e.overlayRev++
-		e.v.redraw()
+		e.v.repaintPageOverlay(page)
 		return true
 	case ui.PointerRelease:
 		if !e.drag.active || !isCropDrag(e.drag.mode) || e.drag.page != page {
 			return false
 		}
-		if ev.Window != (ui.Point{}) {
+		if hasReleaseCoords(ev) {
 			e.updateCropDrag(page, pt)
 		}
 		r := e.drag.preview
@@ -771,7 +942,7 @@ func (e *Editor) onCropPress(page int, pt PagePoint, tol float32) bool {
 				origRect: e.cropBox.rect, preview: e.cropBox.rect, handle: h,
 			}
 			e.overlayRev++
-			e.v.redraw()
+			e.v.repaintPageOverlay(page)
 			return true
 		}
 		if rectContains(e.cropBox.rect, pt) {
@@ -780,14 +951,14 @@ func (e *Editor) onCropPress(page int, pt PagePoint, tol float32) bool {
 				origRect: e.cropBox.rect, preview: e.cropBox.rect,
 			}
 			e.overlayRev++
-			e.v.redraw()
+			e.v.repaintPageOverlay(page)
 			return true
 		}
 	}
 	e.cropBox = pendingCropBox{}
 	e.drag = editDragState{active: true, mode: dragCropNew, page: page, start: pt, current: pt}
 	e.overlayRev++
-	e.v.redraw()
+	e.v.repaintPageOverlay(page)
 	return true
 }
 
@@ -813,7 +984,7 @@ func (e *Editor) pageCursor(page int, x, y float32) (s.CursorShape, bool) {
 	}
 	bounds := e.v.layout.page(page)
 	switch e.tool {
-	case ToolInk, ToolRect, ToolArrow, ToolTextBox, ToolNote:
+	case ToolInk, ToolRect, ToolCircle, ToolLine, ToolArrow, ToolTextBox, ToolNote, ToolImage:
 		return s.CursorCrosshair, true
 	case ToolCrop:
 		if e.cropBox.active && e.cropBox.page == page && bounds.W > 0 && bounds.H > 0 {
@@ -840,7 +1011,7 @@ func (e *Editor) onSelectClick(page int, ev ui.PointerEvent, bounds ui.Rect) boo
 	}
 	pt := e.v.viewToPagePoint(page, ev.X, ev.Y, bounds)
 	if hit, ok := e.hitAnnotation(page, pt, e.hitTolerance(page, bounds)); ok && isTextMarkupKind(hit.Kind) {
-		e.selected = hit.ID
+		e.setSelected(hit.ID, page)
 		e.overlayRev++
 		e.v.redraw()
 		return true
@@ -853,7 +1024,7 @@ func (e *Editor) canCopySelected() bool {
 		return false
 	}
 	a, ok := e.findCachedAnnot(e.selected)
-	return ok && (a.Kind == AnnotationTextBox || a.Kind == AnnotationNote)
+	return ok && !isTextMarkupKind(a.Kind) && a.Kind != AnnotationImage && a.Kind != AnnotationUnknown
 }
 
 func (e *Editor) copySelected(c *ui.Context) bool {
@@ -861,42 +1032,35 @@ func (e *Editor) copySelected(c *ui.Context) bool {
 		return false
 	}
 	a, ok := e.findCachedAnnot(e.selected)
-	if !ok || (a.Kind != AnnotationTextBox && a.Kind != AnnotationNote) {
+	if !ok || isTextMarkupKind(a.Kind) || a.Kind == AnnotationImage || a.Kind == AnnotationUnknown {
 		return false
 	}
 	if c != nil && a.Contents != "" {
 		c.WriteClipboard(a.Contents)
 	}
-	if a.Kind == AnnotationTextBox {
-		cp := a
-		e.copiedTextBox = &cp
-	} else {
-		e.copiedTextBox = nil
-	}
+	cp := a
+	cp.Strokes = cloneStrokes(a.Strokes)
+	e.copiedAnnot = &cp
 	return true
 }
 
 func (e *Editor) pasteCopied() bool {
-	if e.copiedTextBox == nil || e.v.document == 0 || len(e.v.pages) == 0 || e.EditingText() {
+	if e.copiedAnnot == nil || e.v.document == 0 || len(e.v.pages) == 0 || e.EditingText() {
 		return false
 	}
 	page := e.v.currentPage()
 	if page < 0 || page >= len(e.v.pages) {
 		return false
 	}
-	src := *e.copiedTextBox
-	r := clampRectToPage(e.v.layout.Geometry.Size(page), PageRect{
-		X: src.Rect.X + 16, Y: src.Rect.Y + 16, W: src.Rect.W, H: src.Rect.H,
-	})
-	spec := AnnotationSpec{
-		Kind: AnnotationTextBox, Rect: r, Color: src.Color,
-		FillColor: src.FillColor, HasFill: src.HasFill,
-		FontSize: src.FontSize, FontFamily: src.FontFamily, Contents: src.Contents,
-	}
+	src := *e.copiedAnnot
+	spec := duplicatedAnnotSpec(src, e.v.layout.Geometry.Size(page))
 	if id, err := e.AddAnnotation(e.v.docContext, page+1, spec); err == nil {
 		e.armPendingCreate(page, id, spec)
-		src.Rect = r
-		e.copiedTextBox = &src
+		e.setSelected(id, page)
+		src.Rect = spec.Rect
+		src.LineStart, src.LineEnd = spec.LineStart, spec.LineEnd
+		src.Strokes = cloneStrokes(spec.Strokes)
+		e.copiedAnnot = &src
 		e.v.redraw()
 		return true
 	}
@@ -908,7 +1072,7 @@ func (e *Editor) clearHoverNote(page int) {
 		e.hoverNote = ""
 		e.hoverNotePage = -1
 		e.overlayRev++
-		e.v.redraw()
+		e.v.repaintPageOverlay(page)
 	}
 }
 
@@ -916,6 +1080,7 @@ func (e *Editor) setHoverNote(page int, id AnnotationID) {
 	if e.hoverNote == id && (id == "" || e.hoverNotePage == page) {
 		return
 	}
+	prevPage := e.hoverNotePage
 	e.hoverNote = id
 	if id == "" {
 		e.hoverNotePage = -1
@@ -923,7 +1088,10 @@ func (e *Editor) setHoverNote(page int, id AnnotationID) {
 		e.hoverNotePage = page
 	}
 	e.overlayRev++
-	e.v.redraw()
+	if prevPage >= 0 && prevPage != page {
+		e.v.repaintPageOverlay(prevPage)
+	}
+	e.v.repaintPageOverlay(page)
 }
 
 func (e *Editor) selectCursor(page int, x, y float32, bounds ui.Rect) (s.CursorShape, bool) {
@@ -934,7 +1102,7 @@ func (e *Editor) selectCursor(page int, x, y float32, bounds ui.Rect) (s.CursorS
 	tol := e.hitTolerance(page, bounds)
 	if e.selected != "" {
 		if a, ok := e.findCachedAnnot(e.selected); ok && a.Page == page+1 {
-			if a.Kind == AnnotationArrow && hitArrowHandle(a, pt, tol) != handleNone {
+			if isLineKind(a.Kind) && hitArrowHandle(a, pt, tol) != handleNone {
 				e.setHoverNote(page, "")
 				return s.CursorCrosshair, true
 			}
@@ -946,7 +1114,7 @@ func (e *Editor) selectCursor(page int, x, y float32, bounds ui.Rect) (s.CursorS
 			}
 		}
 	}
-	if hit, ok := e.hitAnnotation(page, pt, tol); ok {
+	if hit, ok := e.hitAnnotationFilter(page, pt, tol, true); ok {
 		if hit.Kind == AnnotationNote && !e.drag.active && !e.inlineEdit.active {
 			e.setHoverNote(page, hit.ID)
 		} else {

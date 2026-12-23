@@ -38,6 +38,7 @@ type Document struct {
 	modify          bool
 	annotate        bool
 	fillForms       bool
+	assemble        bool
 	source          *fileSource
 	contentAreas    map[int]Rect
 	cachedPage      uintptr
@@ -46,6 +47,8 @@ type Document struct {
 	stashDoc        uintptr
 	stashIDs        []uint64
 	nextStash       uint64
+	fonts           map[[32]byte]uintptr
+	widgetPages     map[int]bool
 	formHandle      uintptr
 	formInfo        *formFillInfo
 	formPin         runtime.Pinner
@@ -53,7 +56,9 @@ type Document struct {
 	formCursor      int32
 }
 
+func (doc *Document) CanCopy() bool      { return doc != nil && doc.copy }
 func (doc *Document) CanModify() bool    { return doc != nil && doc.modify }
+func (doc *Document) CanAssemble() bool  { return doc != nil && (doc.modify || doc.assemble) }
 func (doc *Document) CanAnnotate() bool  { return doc != nil && doc.annotate }
 func (doc *Document) CanFillForms() bool { return doc != nil && (doc.fillForms || doc.annotate) }
 
@@ -96,12 +101,12 @@ func (e *Engine) OpenReader(ctx context.Context, id uint64, reader io.ReaderAt, 
 }
 
 func (e *Engine) open(ctx context.Context, doc *Document, password string, load func(*Document, *byte) (uintptr, cLong)) (*Document, error) {
+	mu.Lock()
+	defer mu.Unlock()
 	if strings.ContainsRune(password, 0) {
 		e.releaseSource(doc)
 		return nil, fmt.Errorf("%w: password contains NUL", ErrInvalidPDF)
 	}
-	mu.Lock()
-	defer mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		e.releaseSource(doc)
 		return nil, err
@@ -132,6 +137,7 @@ func (e *Engine) open(ctx context.Context, doc *Document, password string, load 
 		doc.annotate = permissions&(1<<5) != 0
 		doc.fillForms = permissions&(1<<8) != 0
 		doc.accessible = permissions&(1<<9) != 0
+		doc.assemble = permissions&(1<<10) != 0
 	}
 	if readErr := doc.finishRead(); readErr != nil {
 		err = readErr
@@ -205,14 +211,17 @@ func (e *Engine) releaseSource(doc *Document) {
 
 func (e *Engine) close(doc *Document) {
 	if doc != nil {
-		// Release form focus, page handles, and form environment strictly before closing the document.
+		// Release form focus, page handles, cached fonts, and form environment
+		// strictly before closing the document.
 		e.flushCachedPage(doc)
-		if doc.formHandle != 0 && e.exitFormFill != nil {
-			e.exitFormFill(doc.formHandle)
-			doc.formHandle = 0
-			doc.formInfo = nil
-			doc.formPin.Unpin()
+		e.closeFormEnvLocked(doc)
+		for _, font := range doc.fonts {
+			if font != 0 && e.closeFont != nil {
+				e.closeFont(font)
+			}
 		}
+		doc.fonts = nil
+		doc.widgetPages = nil
 		if doc.handle != 0 {
 			e.closeDocument(doc.handle)
 			doc.handle = 0
@@ -227,25 +236,63 @@ func (e *Engine) close(doc *Document) {
 	}
 }
 
+func (e *Engine) closeFormEnvLocked(doc *Document) {
+	if doc == nil {
+		return
+	}
+	if doc.formHandle != 0 && e.exitFormFill != nil {
+		e.exitFormFill(doc.formHandle)
+		doc.formHandle = 0
+		doc.formInfo = nil
+		doc.formPin.Unpin()
+	}
+	doc.formTextFocused = false
+	doc.formCursor = 0
+}
+
+// resetFormEnvLocked tears down the form-fill environment after structural page
+// edits or flattening so PDFium's internal interactive form cache never holds
+// stale page or widget pointers.
+func (e *Engine) resetFormEnvLocked(doc *Document) {
+	if doc == nil {
+		return
+	}
+	e.flushCachedPage(doc)
+	e.closeFormEnvLocked(doc)
+	doc.widgetPages = nil
+}
+
 func (e *Engine) flushCachedPage(doc *Document) {
 	if doc == nil {
 		return
 	}
 	// Blur any focused form field before closing or mutating pages to avoid dangling form state.
 	if doc.formHandle != 0 && e.formKillFocus != nil {
-		e.formKillFocus(doc.formHandle)
+		if activeFormDoc == nil {
+			e.beginFormCall(doc, doc.cachedPage, doc.cachedPageIndex)
+			e.formKillFocus(doc.formHandle)
+			e.endFormCall()
+		} else {
+			e.formKillFocus(doc.formHandle)
+		}
 	}
 	doc.formTextFocused = false
 	doc.formCursor = 0
 	if doc.cachedPage != 0 && !doc.cachedPageInUse {
-		e.closeFormPage(doc, doc.cachedPage)
+		e.closeFormPage(doc, doc.cachedPage, doc.cachedPageIndex)
 		doc.cachedPage = 0
 	}
 }
 
-func (e *Engine) closeFormPage(doc *Document, page uintptr) {
+func (e *Engine) closeFormPage(doc *Document, page uintptr, pageIdx int) {
 	if doc != nil && doc.formHandle != 0 && e.formBeforeClosePage != nil {
-		e.formBeforeClosePage(page, doc.formHandle)
+		if activeFormDoc == nil {
+			e.beginFormCall(doc, page, pageIdx)
+			e.formBeforeClosePage(page, doc.formHandle)
+			e.endFormCall()
+		} else {
+			e.formBeforeClosePage(page, doc.formHandle)
+		}
 	}
 	e.closePage(page)
 }
@@ -259,13 +306,13 @@ func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)
 		return doc.cachedPage, func(keep bool) {
 			doc.cachedPageInUse = false
 			if !keep && doc.cachedPage != 0 {
-				e.closeFormPage(doc, doc.cachedPage)
+				e.closeFormPage(doc, doc.cachedPage, doc.cachedPageIndex)
 				doc.cachedPage = 0
 			}
 		}
 	}
 	if !doc.cachedPageInUse && doc.cachedPage != 0 {
-		e.closeFormPage(doc, doc.cachedPage)
+		e.closeFormPage(doc, doc.cachedPage, doc.cachedPageIndex)
 		doc.cachedPage = 0
 	}
 	page := e.loadPage(doc.handle, int32(index))
@@ -282,12 +329,12 @@ func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)
 		return page, func(keep bool) {
 			doc.cachedPageInUse = false
 			if !keep && doc.cachedPage == page {
-				e.closeFormPage(doc, doc.cachedPage)
+				e.closeFormPage(doc, doc.cachedPage, doc.cachedPageIndex)
 				doc.cachedPage = 0
 			}
 		}
 	}
-	return page, func(bool) { e.closeFormPage(doc, page) }
+	return page, func(bool) { e.closeFormPage(doc, page, index) }
 }
 
 func (e *Engine) Close(doc *Document) {
@@ -325,7 +372,7 @@ func (e *Engine) drawPage(ctx context.Context, doc *Document, page uintptr, key 
 	} else {
 		e.renderBitmap(bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
 	}
-	if doc != nil && doc.formHandle != 0 && e.fflDraw != nil && e.pageHasWidgets(page) {
+	if doc != nil && doc.formHandle != 0 && e.fflDraw != nil && e.pageHasWidgetsCached(doc, page, key.Page) {
 		e.fflDraw(doc.formHandle, bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
 	}
 	return img, nil

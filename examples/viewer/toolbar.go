@@ -34,7 +34,8 @@ func (d *demo) toolbar() {
 		d.zoomControls()
 		ui.Toggle(d.showEdit, "Edit").Tooltip("Toggle editing tools").
 			Style(s.Height(controlSize), s.PaddingX(8)).
-			Disabled(func() bool { return d.status.Get().PageCount == 0 && !d.showEdit.Get() })
+			Disabled(func() bool { return d.status.Get().PageCount == 0 && !d.showEdit.Get() }).
+			OnChange(d.editVisibilityChanged)
 		ui.Toggle(d.showFind, "").Label("Find in document").Tooltip("Find in document").
 			Style(s.Width(controlSize), s.Height(controlSize), s.Padding(0)).
 			Disabled(func() bool { return d.status.Get().PageCount == 0 && !d.showFind.Get() }).
@@ -44,7 +45,7 @@ func (d *demo) toolbar() {
 			Disabled(func() bool { return d.status.Get().PageCount == 0 })
 		ui.Button("Save").Style(s.Height(controlSize), s.PaddingX(8)).
 			Disabled(func() bool { return d.status.Get().PageCount == 0 }).
-			OnClick(d.saveAs)
+			OnClick(d.save)
 		ui.PrimaryButton("Open PDF").Style(s.Height(controlSize), s.PaddingX(10)).OnClick(d.open)
 	}).Label("PDF controls").Style(s.Width(s.Fill), s.Gap(6), s.Padding(6, chromeInset))
 }
@@ -110,6 +111,8 @@ func (d *demo) viewMenu(menu *ui.Menu) {
 	menu.Item("Fit page").Radio(st.Fit == pdf.FitPage).OnClick(func() { d.viewer.SetFit(pdf.FitPage) })
 	menu.Separator()
 	menu.Item("Rotate clockwise").OnClick(func() { d.viewer.SetRotation(d.status.Peek().Rotation + 1) })
+	menu.Item("Document info").Checked(d.showInfo.Peek()).OnClick(d.toggleInfo)
+	menu.Item("Save As…").Shortcut(ui.Cmd|ui.Shift, ui.KeyS).OnClick(d.saveAs)
 	menu.Item("Hide toolbar").Shortcut(ui.Cmd, ui.KeyP).OnClick(func() { d.setPreview(true) })
 }
 

@@ -117,10 +117,14 @@ type Engine struct {
 	createRectObj      func(float32, float32, float32, float32) uintptr
 	pathMoveTo         func(uintptr, float32, float32) int32
 	pathLineTo         func(uintptr, float32, float32) int32
+	pathBezierTo       func(uintptr, float32, float32, float32, float32, float32, float32) int32
+	pathClose          func(uintptr) int32
 	pathDrawMode       func(uintptr, int32, int32) int32
 	objSetFill         func(uintptr, uint32, uint32, uint32, uint32) int32
 	objSetStroke       func(uintptr, uint32, uint32, uint32, uint32) int32
 	objSetStrokeW      func(uintptr, float32) int32
+	objSetLineCap      func(uintptr, int32) int32
+	objSetLineJoin     func(uintptr, int32) int32
 	objDestroy         func(uintptr)
 	createTextObj      func(uintptr, uintptr, float32) uintptr
 	loadStandardFont   func(uintptr, *byte) uintptr
@@ -130,16 +134,20 @@ type Engine struct {
 	objTransform       func(uintptr, float64, float64, float64, float64, float64, float64)
 	generateContent    func(uintptr) int32
 	setPageRotation    func(uintptr, int32)
+	setMediaBox        func(uintptr, float32, float32, float32, float32)
 	setCropBox         func(uintptr, float32, float32, float32, float32)
 	newPage            func(uintptr, int32, float64, float64) uintptr
 	movePages          func(uintptr, *int32, cLong, int32) int32
 	flattenPage        func(uintptr, int32) int32
+	getMetaText        func(uintptr, *byte, *uint16, cLong) cLong
 
 	// Content insertion and AcroForm symbols.
 	newImageObj          func(uintptr) uintptr
 	imageSetBitmap       func(*uintptr, int32, uintptr, uintptr) int32
+	imageLoadJpegInline  func(*uintptr, int32, uintptr, *fileAccess) int32
 	imageSetMatrix       func(uintptr, float64, float64, float64, float64, float64, float64) int32
 	pageInsertObj        func(uintptr, uintptr)
+	pageRemoveObj        func(uintptr, uintptr) int32
 	initFormFill         func(uintptr, *formFillInfo) uintptr
 	exitFormFill         func(uintptr)
 	fflDraw              func(uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32)
@@ -151,6 +159,7 @@ type Engine struct {
 	formKeyDown          func(uintptr, uintptr, int32, int32) int32
 	formChar             func(uintptr, uintptr, int32, int32) int32
 	formReplaceSel       func(uintptr, uintptr, *uint16)
+	formGetSelectedText  func(uintptr, uintptr, *uint16, cLong) cLong
 	formSelectAll        func(uintptr, uintptr) int32
 	formKillFocus        func(uintptr) int32
 	formSetFocusedAnnot  func(uintptr, uintptr) int32
@@ -159,6 +168,7 @@ type Engine struct {
 	annotFormName        func(uintptr, uintptr, *uint16, cLong) cLong
 	annotFormAltName     func(uintptr, uintptr, *uint16, cLong) cLong
 	annotFormValue       func(uintptr, uintptr, *uint16, cLong) cLong
+	annotFormExportVal   func(uintptr, uintptr, *uint16, cLong) cLong
 	annotFormFlags       func(uintptr, uintptr) int32
 	annotIsChecked       func(uintptr, uintptr) int32
 	annotOptionCount     func(uintptr, uintptr) int32
@@ -299,10 +309,14 @@ func (e *Engine) optionalSymbols() []binding {
 		{"FPDFPageObj_CreateNewRect", &e.createRectObj},
 		{"FPDFPath_MoveTo", &e.pathMoveTo},
 		{"FPDFPath_LineTo", &e.pathLineTo},
+		{"FPDFPath_BezierTo", &e.pathBezierTo},
+		{"FPDFPath_Close", &e.pathClose},
 		{"FPDFPath_SetDrawMode", &e.pathDrawMode},
 		{"FPDFPageObj_SetFillColor", &e.objSetFill},
 		{"FPDFPageObj_SetStrokeColor", &e.objSetStroke},
 		{"FPDFPageObj_SetStrokeWidth", &e.objSetStrokeW},
+		{"FPDFPageObj_SetLineCap", &e.objSetLineCap},
+		{"FPDFPageObj_SetLineJoin", &e.objSetLineJoin},
 		{"FPDFPageObj_Destroy", &e.objDestroy},
 		{"FPDFPageObj_CreateTextObj", &e.createTextObj},
 		{"FPDFText_LoadStandardFont", &e.loadStandardFont},
@@ -312,14 +326,18 @@ func (e *Engine) optionalSymbols() []binding {
 		{"FPDFPageObj_Transform", &e.objTransform},
 		{"FPDFPage_GenerateContent", &e.generateContent},
 		{"FPDFPage_SetRotation", &e.setPageRotation},
+		{"FPDFPage_SetMediaBox", &e.setMediaBox},
 		{"FPDFPage_SetCropBox", &e.setCropBox},
 		{"FPDFPage_New", &e.newPage},
 		{"FPDF_MovePages", &e.movePages},
 		{"FPDFPage_Flatten", &e.flattenPage},
+		{"FPDF_GetMetaText", &e.getMetaText},
 		{"FPDFPageObj_NewImageObj", &e.newImageObj},
 		{"FPDFImageObj_SetBitmap", &e.imageSetBitmap},
+		{"FPDFImageObj_LoadJpegFileInline", &e.imageLoadJpegInline},
 		{"FPDFImageObj_SetMatrix", &e.imageSetMatrix},
 		{"FPDFPage_InsertObject", &e.pageInsertObj},
+		{"FPDFPage_RemoveObject", &e.pageRemoveObj},
 		{"FPDFDOC_InitFormFillEnvironment", &e.initFormFill},
 		{"FPDFDOC_ExitFormFillEnvironment", &e.exitFormFill},
 		{"FPDF_FFLDraw", &e.fflDraw},
@@ -331,6 +349,7 @@ func (e *Engine) optionalSymbols() []binding {
 		{"FORM_OnKeyDown", &e.formKeyDown},
 		{"FORM_OnChar", &e.formChar},
 		{"FORM_ReplaceSelection", &e.formReplaceSel},
+		{"FORM_GetSelectedText", &e.formGetSelectedText},
 		{"FORM_SelectAllText", &e.formSelectAll},
 		{"FORM_ForceToKillFocus", &e.formKillFocus},
 		{"FORM_SetFocusedAnnot", &e.formSetFocusedAnnot},
@@ -339,6 +358,7 @@ func (e *Engine) optionalSymbols() []binding {
 		{"FPDFAnnot_GetFormFieldName", &e.annotFormName},
 		{"FPDFAnnot_GetFormFieldAlternateName", &e.annotFormAltName},
 		{"FPDFAnnot_GetFormFieldValue", &e.annotFormValue},
+		{"FPDFAnnot_GetFormFieldExportValue", &e.annotFormExportVal},
 		{"FPDFAnnot_GetFormFieldFlags", &e.annotFormFlags},
 		{"FPDFAnnot_IsChecked", &e.annotIsChecked},
 		{"FPDFAnnot_GetOptionCount", &e.annotOptionCount},

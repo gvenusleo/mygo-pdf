@@ -43,7 +43,7 @@ func TestEditHistoryInvariants(t *testing.T) {
 	if !h.dirty() || !h.canUndo() || h.canRedo() {
 		t.Fatal("history after 2 pushes should be dirty and undoable")
 	}
-	h.markSaved()
+	h.markSaved(0)
 	if h.dirty() {
 		t.Fatal("history should be clean immediately after markSaved")
 	}
@@ -52,9 +52,10 @@ func TestEditHistoryInvariants(t *testing.T) {
 	if !h.dirty() {
 		t.Fatal("history should be dirty after push beyond saved point")
 	}
-	if _, ok := h.popUndo(); !ok {
-		t.Fatal("popUndo failed")
+	if _, ok := h.peekUndo(); !ok {
+		t.Fatal("peekUndo failed")
 	}
+	h.commitUndo()
 	if h.dirty() || !h.canRedo() {
 		t.Fatal("undoing back to savedSeq should restore clean state")
 	}
@@ -69,9 +70,9 @@ func TestEditHistoryInvariants(t *testing.T) {
 		t.Fatalf("capacity eviction dropped = %v, want [1]", dropped)
 	}
 	// Undoing past saved point (2) and pushing invalidates saved baseline.
-	h.popUndo()
-	h.popUndo()
-	h.popUndo()
+	h.commitUndo()
+	h.commitUndo()
+	h.commitUndo()
 	if !h.dirty() {
 		t.Fatal("undoing past saved point should be dirty")
 	}
@@ -188,20 +189,19 @@ func TestEditAnnotationsUndoRedoSaveAndPartialInvalidation(t *testing.T) {
 	var saved bytes.Buffer
 	saveDone := false
 	var saveErr error
-	if req := ed.Save(t.Context(), &saved, SaveOptions{}, func(err error) {
+	saveReq := ed.Save(t.Context(), &saved, SaveOptions{}, func(err error) {
 		saveErr = err
 		saveDone = true
-	}); req == 0 {
+	})
+	if saveReq == 0 {
 		t.Fatal("Save returned request ID 0")
 	}
 	await(t, updates, view, func() bool { return saveDone })
 	if saveErr != nil || saved.Len() == 0 {
 		t.Fatalf("Save failed: err=%v len=%d", saveErr, saved.Len())
 	}
-	ed.MarkSaved()
-	if v.State().Edit.Dirty {
-		t.Fatal("expected Dirty=false after MarkSaved")
-	}
+	ed.MarkSaved(saveReq)
+	await(t, updates, view, func() bool { return !v.State().Edit.Dirty })
 
 	// Reopen saved PDF and verify annotation persisted with updated rect.
 	v.LoadBytes(t.Context(), saved.Bytes(), OpenDocument)

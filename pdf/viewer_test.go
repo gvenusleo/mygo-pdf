@@ -500,7 +500,7 @@ func TestAdjacentTilesFillTheirLayoutBoxes(t *testing.T) {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(0, 0, 0, 1))).Children(func() {
 			ui.Box().Style(s.Position(s.Absolute), s.Left(bounds.X), s.Top(bounds.Y), s.Width(bounds.W), s.Height(bounds.H), s.Overflow(s.Clip)).
 				Draw(func(p *ui.Painter, r ui.Rect) {
-					v.paintTiles(p, r, 0, v.tileKeys)
+					v.paintTiles(p, r, 0, v.tileKeys, nil, image.Point{})
 				})
 		})
 	}, 610, 330)
@@ -531,7 +531,7 @@ func TestTileEdgesMatchPainterRounding(t *testing.T) {
 	bounds := ui.Rect{W: 512, H: 255.74975}
 	view := ui.NewTester(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGB(0, 0, 0))).Draw(func(p *ui.Painter, _ ui.Rect) {
-			v.paintTiles(p, bounds, 0, []rasterKey{left, right})
+			v.paintTiles(p, bounds, 0, []rasterKey{left, right}, nil, image.Point{})
 			p.Fill(ui.Rect{X: bounds.W, W: 10, H: bounds.H}, white, 0)
 		})
 	}, 522, 260)
@@ -646,23 +646,23 @@ func assertCleanTester(t *testing.T, view *ui.Tester) {
 	view.Close()
 }
 
-func testEngine(t *testing.T) func() (*engine, error) {
-	t.Helper()
+func testEngine(tb testing.TB) func() (*engine, error) {
+	tb.Helper()
 	name, err := pdfium.LibraryName()
 	if err != nil {
-		t.Skip(err)
+		tb.Skip(err)
 	}
 	path := os.Getenv("MYGO_PDF_TEST_LIBRARY")
 	if path == "" {
 		path, err = filepath.Abs(filepath.Join("..", "build", "test-resources", runtime.GOOS+"-"+runtime.GOARCH, "pdfium", name))
 		if err != nil {
-			t.Fatal(err)
+			tb.Fatal(err)
 		}
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			if os.Getenv("MYGO_PDF_REQUIRE_INTEGRATION") == "1" {
-				t.Fatalf("PDFium integration requires %s", path)
+				tb.Fatalf("PDFium integration requires %s", path)
 			}
-			t.Skip("local PDFium resources have not been prepared")
+			tb.Skip("local PDFium resources have not been prepared")
 		}
 	}
 	return func() (*engine, error) { return pdfium.LoadEngine(path) }

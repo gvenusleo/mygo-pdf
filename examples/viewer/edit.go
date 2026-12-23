@@ -1,11 +1,13 @@
 package main
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -26,7 +28,9 @@ var editTools = []editToolItem{
 	{"Strike", pdf.ToolStrikeout},
 	{"Note", pdf.ToolNote},
 	{"Ink", pdf.ToolInk},
+	{"Line", pdf.ToolLine},
 	{"Rect", pdf.ToolRect},
+	{"Circle", pdf.ToolCircle},
 	{"Arrow", pdf.ToolArrow},
 	{"Text", pdf.ToolTextBox},
 	{"Crop", pdf.ToolCrop},
@@ -46,6 +50,29 @@ var editSwatches = []colorSwatch{
 	{"Ink", pdf.RGBA{R: 20, G: 20, B: 20, A: 255}},
 }
 
+var (
+	strokeWidthPresets = []float32{1, 2, 3, 5}
+	fontSizePresets    = []float32{12, 14, 18, 24}
+)
+
+func (d *demo) editVisibilityChanged() {
+	if !d.showEdit.Peek() {
+		if ed := d.viewer.Editor(); ed != nil {
+			ed.SetTool(pdf.ToolSelect)
+		}
+	}
+}
+
+func (d *demo) runEdit(err error) {
+	if err != nil {
+		d.readErr.Set(err)
+		return
+	}
+	if d.readErr.Peek() != nil {
+		d.readErr.Set(nil)
+	}
+}
+
 func (d *demo) editBar() {
 	ui.Toolbar(func() {
 		ed := d.viewer.Editor()
@@ -55,25 +82,47 @@ func (d *demo) editBar() {
 		}
 		for _, item := range editTools {
 			active := func() bool { return d.status.Get().Edit.Tool == item.tool }
+			toolDisabled := func() bool {
+				if disabled() {
+					return true
+				}
+				edSt := d.status.Get().Edit
+				switch item.tool {
+				case pdf.ToolSelect:
+					return false
+				case pdf.ToolCrop:
+					return !edSt.CanModify
+				default:
+					return !edSt.CanAnnotate
+				}
+			}
 			ui.Button(item.label).
 				Style(
-					s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12),
+					s.Height(controlSize-2), s.PaddingX(7), s.FontSize(12),
 					s.When(active, s.Background(s.Palette.SurfacePressed)),
 				).
-				Disabled(disabled).
+				Disabled(toolDisabled).
 				OnClick(func() { d.selectEditTool(ed, item.tool) })
 		}
+		imgActive := func() bool { return d.status.Get().Edit.Tool == pdf.ToolImage }
+		ui.Button("Image…").
+			Style(
+				s.Height(controlSize-2), s.PaddingX(7), s.FontSize(12),
+				s.When(imgActive, s.Background(s.Palette.SurfacePressed)),
+			).
+			Disabled(func() bool { return disabled() || !d.status.Get().Edit.CanAnnotate }).
+			OnClick(d.pickImageToPlace)
 		ui.Spacer()
 		d.colorSwatches(ed, disabled)
 		ui.Button("Undo").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 			Disabled(func() bool { return disabled() || !d.status.Get().Edit.CanUndo }).
-			OnClick(func() { _ = ed.Undo(d.ctx) })
+			OnClick(func() { d.runEdit(ed.Undo(d.ctx)) })
 		ui.Button("Redo").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 			Disabled(func() bool { return disabled() || !d.status.Get().Edit.CanRedo }).
-			OnClick(func() { _ = ed.Redo(d.ctx) })
+			OnClick(func() { d.runEdit(ed.Redo(d.ctx)) })
 		ui.MenuButton("Pages", d.pagesMenu).Style(s.Height(controlSize-2), s.FontSize(12)).
 			Disabled(disabled)
-	}).Label("Editing tools").Style(s.Width(s.Fill), s.Gap(4), s.Padding(0, chromeInset, 6))
+	}).Label("Editing tools").Style(s.Width(s.Fill), s.Wrap(true), s.Gap(4), s.Padding(0, chromeInset, 6))
 }
 
 func (d *demo) colorSwatches(ed *pdf.Editor, disabled func() bool) {
@@ -108,20 +157,25 @@ func (d *demo) applyColorSwatch(ed *pdf.Editor, idx int) {
 	}
 	d.annotColorIdx.Set(idx)
 	st := ed.ToolStyle()
-	st.Color = editSwatches[idx].color
+	st.Color = toolSwatchColor(d.status.Peek().Edit.Tool, editSwatches[idx].color)
 	ed.SetToolStyle(st)
 	sel := d.selectedAnnot.Peek()
-	if sel.ID != "" && sel.Page > 0 && swColor(sel.Kind, editSwatches[idx].color).A > 0 {
-		c := swColor(sel.Kind, editSwatches[idx].color)
-		_ = ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{Color: &c})
+	if sel.ID != "" && sel.Page > 0 {
+		if c := annotSwatchColor(sel.Kind, editSwatches[idx].color); c.A > 0 {
+			d.runEdit(ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{Color: &c}))
+		}
 	}
 }
 
-func swColor(kind pdf.AnnotationKind, c pdf.RGBA) pdf.RGBA {
-	if c.A == 0 {
-		return c
+func toolSwatchColor(tool pdf.Tool, c pdf.RGBA) pdf.RGBA {
+	if c.A > 0 && tool == pdf.ToolHighlight {
+		c.A = 128
 	}
-	if kind == pdf.AnnotationHighlight && c.A > 160 {
+	return c
+}
+
+func annotSwatchColor(kind pdf.AnnotationKind, c pdf.RGBA) pdf.RGBA {
+	if c.A > 0 && kind == pdf.AnnotationHighlight {
 		c.A = 128
 	}
 	return c
@@ -132,34 +186,71 @@ func (d *demo) selectEditTool(ed *pdf.Editor, tool pdf.Tool) {
 		return
 	}
 	if d.status.Peek().HasSelection {
-		var mk pdf.MarkupKind
-		var isMarkup bool
-		switch tool {
-		case pdf.ToolHighlight:
-			mk, isMarkup = pdf.MarkupHighlight, true
-		case pdf.ToolUnderline:
-			mk, isMarkup = pdf.MarkupUnderline, true
-		case pdf.ToolStrikeout:
-			mk, isMarkup = pdf.MarkupStrikeout, true
-		}
-		if isMarkup {
+		if mk, ok := toolMarkupKind(tool); ok {
 			var c pdf.RGBA
 			if idx := d.annotColorIdx.Peek(); idx > 0 && idx < len(editSwatches) {
-				c = swColor(pdf.AnnotationHighlight, editSwatches[idx].color)
-				if mk != pdf.MarkupHighlight {
-					c = editSwatches[idx].color
+				c = editSwatches[idx].color
+				if mk == pdf.MarkupHighlight {
+					c.A = 128
 				}
 			}
 			if _, err := ed.HighlightSelection(d.ctx, mk, c); err == nil {
+				d.runEdit(nil)
 				return
 			}
 		}
 	}
+	st := ed.ToolStyle()
+	if idx := d.annotColorIdx.Peek(); idx >= 0 && idx < len(editSwatches) {
+		st.Color = toolSwatchColor(tool, editSwatches[idx].color)
+		ed.SetToolStyle(st)
+	}
 	ed.SetTool(tool)
 }
 
-var strokeWidthPresets = []float32{1, 2, 3, 5}
-var fontSizePresets = []float32{12, 14, 18, 24}
+func toolMarkupKind(tool pdf.Tool) (pdf.MarkupKind, bool) {
+	switch tool {
+	case pdf.ToolHighlight:
+		return pdf.MarkupHighlight, true
+	case pdf.ToolUnderline:
+		return pdf.MarkupUnderline, true
+	case pdf.ToolStrikeout:
+		return pdf.MarkupStrikeout, true
+	default:
+		return 0, false
+	}
+}
+
+func (d *demo) pickImageToPlace() {
+	ed := d.viewer.Editor()
+	if ed == nil {
+		return
+	}
+	window := d.window
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: window, Title: "Insert Image or Signature",
+			Filters: []mygo.FileFilter{{Name: "Images", Extensions: []string{"png", "jpg", "jpeg"}}},
+		})
+		if err != nil || len(paths) == 0 {
+			if err != nil {
+				window.Update(func() { d.readErr.Set(err) })
+			}
+			return
+		}
+		data, err := os.ReadFile(paths[0])
+		window.Update(func() {
+			if d.ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				d.readErr.Set(err)
+				return
+			}
+			d.runEdit(ed.SetPendingImage(pdf.ImageInsertSpec{Data: data}))
+		})
+	}()
+}
 
 func (d *demo) floatingAnnotBar() {
 	ui.Row().
@@ -177,7 +268,7 @@ func (d *demo) floatingAnnotBar() {
 					ui.PrimaryButton("Apply crop").Style(s.Height(controlSize-2), s.PaddingX(10), s.FontSize(12)).
 						OnClick(func() {
 							if ed != nil {
-								_ = ed.ApplyCrop(d.ctx)
+								d.runEdit(ed.ApplyCrop(d.ctx))
 							}
 						})
 					ui.Button("Cancel").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
@@ -187,7 +278,18 @@ func (d *demo) floatingAnnotBar() {
 							}
 						})
 				}, func() {
-					d.selectedAnnotControls(ed)
+					ui.Show(func() bool { return d.status.Get().Edit.HasPendingImage }, func() {
+						ui.Text("Click or drag on a page to place image").
+							Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.PaddingX(6))
+						ui.Button("Cancel").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
+							OnClick(func() {
+								if ed != nil {
+									ed.SetTool(pdf.ToolSelect)
+								}
+							})
+					}, func() {
+						d.selectedAnnotControls(ed)
+					})
 				})
 			}).Label("Selected annotation").
 				Style(
@@ -203,8 +305,8 @@ func (d *demo) selectedAnnotControls(ed *pdf.Editor) {
 	ui.Text(func() string { return annotKindLabel(d.selectedAnnot.Get().Kind) }).
 		Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.PaddingX(4))
 	ui.Show(func() bool {
-		k := d.selectedAnnot.Get().Kind
-		return k == pdf.AnnotationNote || k == pdf.AnnotationTextBox
+		sel := d.selectedAnnot.Get()
+		return sel.Kind == pdf.AnnotationNote || (sel.Kind == pdf.AnnotationTextBox && !strings.Contains(sel.Contents, "\n"))
 	}, func() {
 		d.annotField = ui.TextInput(d.annotText).Placeholder("Annotation text").
 			OnSubmit(d.applyAnnotText)
@@ -213,28 +315,48 @@ func (d *demo) selectedAnnotControls(ed *pdf.Editor) {
 		ui.Button("Apply").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 			OnClick(d.applyAnnotText)
 	})
+	ui.Show(func() bool {
+		sel := d.selectedAnnot.Get()
+		return sel.Kind == pdf.AnnotationTextBox && strings.Contains(sel.Contents, "\n")
+	}, func() {
+		ui.Text("Double-click box to edit text").
+			Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.PaddingX(4))
+	})
 	ui.Show(func() bool { return d.selectedAnnot.Get().Kind == pdf.AnnotationTextBox }, func() {
 		d.fontSizeButtons(ed)
 	})
 	ui.Show(func() bool {
 		k := d.selectedAnnot.Get().Kind
-		return k == pdf.AnnotationInk || k == pdf.AnnotationRect || k == pdf.AnnotationArrow
+		return k == pdf.AnnotationInk || k == pdf.AnnotationLine ||
+			k == pdf.AnnotationRect || k == pdf.AnnotationCircle || k == pdf.AnnotationArrow
 	}, func() {
 		d.strokeWidthButtons(ed)
 	})
-	ui.Show(func() bool { return d.selectedAnnot.Get().Kind == pdf.AnnotationRect }, func() {
+	ui.Show(func() bool {
+		k := d.selectedAnnot.Get().Kind
+		return k == pdf.AnnotationRect || k == pdf.AnnotationCircle
+	}, func() {
 		hasFill := func() bool { return d.selectedAnnot.Get().HasFill }
 		ui.Button("Fill").
 			Style(
 				s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12),
 				s.When(hasFill, s.Background(s.Palette.SurfacePressed)),
 			).
-			OnClick(func() { d.toggleRectFill(ed) })
+			OnClick(func() { d.toggleShapeFill(ed) })
 	})
-	ui.Button("Delete").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
+	ui.Button("Duplicate").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
+		Disabled(func() bool { return !d.status.Get().Edit.CanAnnotate }).
 		OnClick(func() {
 			if ed != nil {
-				_ = ed.DeleteSelected(d.ctx)
+				_, err := ed.DuplicateSelected(d.ctx)
+				d.runEdit(err)
+			}
+		})
+	ui.Button("Delete").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
+		Disabled(func() bool { return !d.status.Get().Edit.CanAnnotate }).
+		OnClick(func() {
+			if ed != nil {
+				d.runEdit(ed.DeleteSelected(d.ctx))
 			}
 		})
 }
@@ -259,7 +381,7 @@ func (d *demo) strokeWidthButtons(ed *pdf.Editor) {
 				ed.SetToolStyle(st)
 				if sel := d.selectedAnnot.Peek(); sel.ID != "" && sel.Page > 0 {
 					ww := w
-					_ = ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{StrokeWidth: &ww})
+					d.runEdit(ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{StrokeWidth: &ww}))
 				}
 			})
 	}
@@ -285,13 +407,13 @@ func (d *demo) fontSizeButtons(ed *pdf.Editor) {
 				ed.SetToolStyle(st)
 				if sel := d.selectedAnnot.Peek(); sel.ID != "" && sel.Page > 0 {
 					fs := sz
-					_ = ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{FontSize: &fs})
+					d.runEdit(ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{FontSize: &fs}))
 				}
 			})
 	}
 }
 
-func (d *demo) toggleRectFill(ed *pdf.Editor) {
+func (d *demo) toggleShapeFill(ed *pdf.Editor) {
 	sel := d.selectedAnnot.Peek()
 	if ed == nil || sel.ID == "" || sel.Page <= 0 {
 		return
@@ -302,7 +424,7 @@ func (d *demo) toggleRectFill(ed *pdf.Editor) {
 		fill = pdf.RGBA{R: 37, G: 99, B: 235, A: 255}
 	}
 	fill.A = 64
-	_ = ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{HasFill: &next, FillColor: &fill})
+	d.runEdit(ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{HasFill: &next, FillColor: &fill}))
 }
 
 func (d *demo) applyAnnotText() {
@@ -312,7 +434,7 @@ func (d *demo) applyAnnotText() {
 		return
 	}
 	text := d.annotText.Peek()
-	_ = ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{Contents: &text})
+	d.runEdit(ed.UpdateAnnotation(d.ctx, sel.Page, sel.ID, pdf.AnnotationPatch{Contents: &text}))
 }
 
 func (d *demo) syncSelectedAnnotation(_ pdf.State) {
@@ -328,9 +450,27 @@ func (d *demo) syncSelectedAnnotation(_ pdf.State) {
 	}
 	prev := d.selectedAnnot.Peek()
 	d.selectedAnnot.Set(a)
-	if prev.ID != a.ID || (d.annotField == nil || !d.annotField.Focused()) {
+	if prev.ID != a.ID {
+		d.annotText.Set(a.Contents)
+		if idx := matchColorSwatch(a.Color); idx >= 0 {
+			d.annotColorIdx.Set(idx)
+		}
+	} else if prev.Contents != a.Contents && (d.annotField == nil || !d.annotField.Focused()) {
 		d.annotText.Set(a.Contents)
 	}
+}
+
+func matchColorSwatch(c pdf.RGBA) int {
+	if c.A == 0 {
+		return -1
+	}
+	for i := 1; i < len(editSwatches); i++ {
+		sw := editSwatches[i].color
+		if sw.R == c.R && sw.G == c.G && sw.B == c.B {
+			return i
+		}
+	}
+	return -1
 }
 
 func (d *demo) textFieldFocused() bool {
@@ -344,20 +484,22 @@ func (d *demo) textFieldFocused() bool {
 }
 
 func (d *demo) undoShortcut() {
-	if d.textFieldFocused() {
+	st := d.status.Peek().Edit
+	if d.textFieldFocused() || st.Dragging || !st.CanUndo {
 		return
 	}
-	if ed := d.viewer.Editor(); ed != nil && d.status.Peek().Edit.CanUndo {
-		_ = ed.Undo(d.ctx)
+	if ed := d.viewer.Editor(); ed != nil {
+		d.runEdit(ed.Undo(d.ctx))
 	}
 }
 
 func (d *demo) redoShortcut() {
-	if d.textFieldFocused() {
+	st := d.status.Peek().Edit
+	if d.textFieldFocused() || st.Dragging || !st.CanRedo {
 		return
 	}
-	if ed := d.viewer.Editor(); ed != nil && d.status.Peek().Edit.CanRedo {
-		_ = ed.Redo(d.ctx)
+	if ed := d.viewer.Editor(); ed != nil {
+		d.runEdit(ed.Redo(d.ctx))
 	}
 }
 
@@ -373,12 +515,18 @@ func annotKindLabel(k pdf.AnnotationKind) string {
 		return "Note"
 	case pdf.AnnotationInk:
 		return "Ink"
+	case pdf.AnnotationLine:
+		return "Line"
 	case pdf.AnnotationRect:
 		return "Rectangle"
+	case pdf.AnnotationCircle:
+		return "Circle"
 	case pdf.AnnotationArrow:
 		return "Arrow"
 	case pdf.AnnotationTextBox:
 		return "Text box"
+	case pdf.AnnotationImage:
+		return "Image"
 	default:
 		return "Annotation"
 	}
@@ -391,16 +539,18 @@ func (d *demo) pagesMenu(menu *ui.Menu) {
 		return
 	}
 	page := st.Page
-	menu.Item("Rotate page 90° CW").OnClick(func() { _ = ed.RotatePages(d.ctx, []int{page}, 1) })
-	menu.Item("Reset page crop").OnClick(func() { _ = ed.ResetCrop(d.ctx, []int{page}) })
+	canAssemble := st.Edit.CanAssemble
+	canModify := st.Edit.CanModify
+	menu.Item("Rotate page 90° CW").Disabled(!canAssemble).OnClick(func() { d.runEdit(ed.RotatePages(d.ctx, []int{page}, 1)) })
+	menu.Item("Reset page crop").Disabled(!canModify).OnClick(func() { d.runEdit(ed.ResetCrop(d.ctx, []int{page})) })
 	menu.Separator()
-	menu.Item("Insert blank page after").OnClick(func() { _ = ed.InsertBlankPage(d.ctx, page, pdf.PageSize{}) })
-	menu.Item("Import PDF after…").OnClick(func() { d.importAfter(page) })
-	menu.Item("Move page up").Disabled(page <= 1).OnClick(func() { _ = ed.MovePages(d.ctx, []int{page}, page-1) })
-	menu.Item("Move page down").Disabled(page >= st.PageCount).OnClick(func() { _ = ed.MovePages(d.ctx, []int{page}, page+1) })
-	menu.Item("Delete page").Disabled(st.PageCount <= 1).OnClick(func() { _ = ed.DeletePages(d.ctx, []int{page}) })
+	menu.Item("Insert blank page after").Disabled(!canAssemble).OnClick(func() { d.runEdit(ed.InsertBlankPage(d.ctx, page, pdf.PageSize{})) })
+	menu.Item("Import PDF after…").Disabled(!canAssemble).OnClick(func() { d.importAfter(page) })
+	menu.Item("Move page up").Disabled(!canAssemble || page <= 1).OnClick(func() { d.runEdit(ed.MovePages(d.ctx, []int{page}, page-1)) })
+	menu.Item("Move page down").Disabled(!canAssemble || page >= st.PageCount).OnClick(func() { d.runEdit(ed.MovePages(d.ctx, []int{page}, page+1)) })
+	menu.Item("Delete page").Disabled(!canAssemble || st.PageCount <= 1).OnClick(func() { d.runEdit(ed.DeletePages(d.ctx, []int{page})) })
 	menu.Separator()
-	menu.Item("Flatten page").OnClick(func() { _ = ed.FlattenPage(d.ctx, page, pdf.FlattenDisplay) })
+	menu.Item("Flatten page").Disabled(!canModify).OnClick(func() { d.runEdit(ed.FlattenPage(d.ctx, page, pdf.FlattenDisplay)) })
 	menu.Item("Export current page…").OnClick(func() { d.exportPage(page) })
 }
 
@@ -416,6 +566,9 @@ func (d *demo) importAfter(afterPage int) {
 			Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
 		})
 		if err != nil || len(paths) == 0 {
+			if err != nil {
+				window.Update(func() { d.readErr.Set(err) })
+			}
 			return
 		}
 		data, err := os.ReadFile(paths[0])
@@ -427,9 +580,22 @@ func (d *demo) importAfter(afterPage int) {
 				d.readErr.Set(err)
 				return
 			}
-			_ = ed.ImportPages(d.ctx, data, "", nil, afterPage)
+			d.runEdit(ed.ImportPages(d.ctx, data, "", nil, afterPage))
 		})
 	}()
+}
+
+func (d *demo) save() {
+	ed := d.viewer.Editor()
+	if ed == nil || d.saving || d.status.Peek().PageCount == 0 {
+		return
+	}
+	if target := d.path.Peek(); target != "" {
+		d.saving = true
+		d.commitSaveToPath(ed, target)
+		return
+	}
+	d.saveAs()
 }
 
 func (d *demo) saveAs() {
@@ -439,13 +605,16 @@ func (d *demo) saveAs() {
 	}
 	d.saving = true
 	window := d.window
-	defaultName := d.displayedName.Peek()
-	if defaultName == "" {
-		defaultName = "edited.pdf"
+	defaultPath := d.path.Peek()
+	if defaultPath == "" {
+		defaultPath = d.displayedName.Peek()
+	}
+	if defaultPath == "" {
+		defaultPath = "edited.pdf"
 	}
 	go func() {
 		target, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent: window, Title: "Save PDF", DefaultPath: defaultName,
+			Parent: window, Title: "Save PDF", DefaultPath: defaultPath,
 			Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
 		})
 		window.Update(func() {
@@ -462,62 +631,121 @@ func (d *demo) saveAs() {
 }
 
 func (d *demo) commitSaveToPath(ed *pdf.Editor, target string) {
-	var buf bytes.Buffer
-	req := ed.Save(d.ctx, &buf, pdf.SaveOptions{}, func(saveErr error) {
-		if saveErr != nil {
-			d.saving = false
-			d.readErr.Set(saveErr)
-			return
-		}
-		data := bytes.Clone(buf.Bytes())
-		// Only detach LoadReaderAt when overwriting the currently open local file handle.
-		overwritingOpen := d.openClosed != nil && d.path.Peek() != "" && filepath.Clean(target) == filepath.Clean(d.path.Peek())
-		window := d.window
-		go func() {
-			tmpPath, writeErr := writeTempFile(target, data)
-			if writeErr != nil {
-				window.Update(func() {
-					d.saving = false
-					d.readErr.Set(writeErr)
-				})
-				return
-			}
-			var waitClosed chan struct{}
-			if overwritingOpen {
-				detached := make(chan chan struct{}, 1)
-				window.Update(func() {
-					waitClosed = d.openClosed
-					d.openClosed = nil
-					if waitClosed != nil {
-						d.viewer.LoadBytes(d.ctx, bytes.Clone(data), pdf.RefreshDocument)
-					}
-					detached <- waitClosed
-				})
-				if ch := <-detached; ch != nil {
-					<-ch
-				}
-			}
-			renameErr := os.Rename(tmpPath, target)
-			if renameErr != nil {
-				_ = os.Remove(tmpPath)
-			}
+	saveDocGen := d.status.Peek().DisplayedGeneration
+	openPath := d.path.Peek()
+	hasOpenLease := d.openClosed != nil && openPath != ""
+	window := d.window
+
+	go func() {
+		realTarget, mode, tmp, err := prepareAtomicTempFile(target)
+		if err != nil {
 			window.Update(func() {
 				d.saving = false
-				if renameErr != nil {
-					d.readErr.Set(renameErr)
+				d.readErr.Set(err)
+			})
+			return
+		}
+		overwritingOpen := hasOpenLease && sameFilePath(realTarget, openPath)
+		window.Update(func() {
+			if d.ctx.Err() != nil || d.status.Peek().DisplayedGeneration != saveDocGen {
+				d.saving = false
+				go cleanupTempFile(tmp)
+				return
+			}
+			var saveReq uint64
+			saveReq = ed.Save(d.ctx, tmp, pdf.SaveOptions{}, func(saveErr error) {
+				if saveErr != nil {
+					d.saving = false
+					d.readErr.Set(saveErr)
+					go cleanupTempFile(tmp)
 					return
 				}
-				d.readErr.Set(nil)
-				if !overwritingOpen {
-					ed.MarkSaved()
-				}
-				d.path.Set(target)
-				d.displayedName.Set(filepath.Base(target))
+				go d.finalizeAtomicSave(ed, tmp, realTarget, target, mode, saveDocGen, saveReq, overwritingOpen)
 			})
-		}()
-	})
-	if req == 0 {
+			if saveReq == 0 {
+				d.saving = false
+				go cleanupTempFile(tmp)
+			}
+		})
+	}()
+}
+
+func (d *demo) finalizeAtomicSave(
+	ed *pdf.Editor, tmp *os.File, realTarget, displayTarget string,
+	mode fs.FileMode, saveDocGen, saveReq uint64, overwritingOpen bool,
+) {
+	tmpPath := tmp.Name()
+	if err := syncAndCloseTempFile(tmp, mode); err != nil {
+		d.window.Update(func() {
+			d.saving = false
+			d.readErr.Set(err)
+		})
+		return
+	}
+	if overwritingOpen {
+		if err := d.detachOpenFileForReplace(tmpPath, saveDocGen); err != nil {
+			_ = os.Remove(tmpPath)
+			d.window.Update(func() {
+				d.saving = false
+				if d.ctx.Err() == nil {
+					d.readErr.Set(err)
+				}
+			})
+			return
+		}
+	}
+	renameErr := os.Rename(tmpPath, realTarget)
+	if renameErr != nil {
+		_ = os.Remove(tmpPath)
+	}
+	d.window.Update(func() {
 		d.saving = false
+		if renameErr != nil {
+			d.readErr.Set(renameErr)
+			return
+		}
+		d.readErr.Set(nil)
+		if d.status.Peek().DisplayedGeneration == saveDocGen {
+			if !overwritingOpen {
+				ed.MarkSaved(saveReq)
+			}
+			d.path.Set(displayTarget)
+			d.displayedName.Set(filepath.Base(displayTarget))
+		}
+	})
+}
+
+func (d *demo) detachOpenFileForReplace(tmpPath string, saveDocGen uint64) error {
+	data, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return err
+	}
+	detached := make(chan chan struct{}, 1)
+	d.window.Update(func() {
+		var waitClosed chan struct{}
+		if d.ctx.Err() == nil && d.status.Peek().DisplayedGeneration == saveDocGen && d.openClosed != nil {
+			waitClosed = d.openClosed
+			d.openClosed = nil
+			if d.openCancel != nil {
+				d.openCancel()
+				d.openCancel = nil
+			}
+			d.viewer.LoadBytes(d.ctx, data, pdf.RefreshDocument)
+		}
+		detached <- waitClosed
+	})
+	select {
+	case ch := <-detached:
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-d.ctx.Done():
+				return d.ctx.Err()
+			}
+		}
+		return nil
+	case <-d.ctx.Done():
+		return d.ctx.Err()
 	}
 }
 
@@ -528,45 +756,135 @@ func (d *demo) exportPage(page int) {
 	}
 	d.saving = true
 	window := d.window
+	openPath := d.path.Peek()
 	go func() {
 		target, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent: window, Title: "Export Page", DefaultPath: "page.pdf",
+			Parent: window, Title: "Export Page", DefaultPath: fmt.Sprintf("page-%d.pdf", page),
 			Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
 		})
-		window.Update(func() {
-			if d.ctx.Err() != nil || err != nil || target == "" {
+		if err != nil || target == "" {
+			window.Update(func() {
 				d.saving = false
+				if err != nil {
+					d.readErr.Set(err)
+				}
+			})
+			return
+		}
+		realTarget, mode, tmp, prepErr := prepareAtomicTempFile(target)
+		if prepErr == nil && openPath != "" && sameFilePath(realTarget, openPath) {
+			cleanupTempFile(tmp)
+			prepErr = errors.New("cannot overwrite the currently open PDF when exporting pages")
+		}
+		if prepErr != nil {
+			window.Update(func() {
+				d.saving = false
+				d.readErr.Set(prepErr)
+			})
+			return
+		}
+		window.Update(func() {
+			if d.ctx.Err() != nil {
+				d.saving = false
+				go cleanupTempFile(tmp)
 				return
 			}
-			var buf bytes.Buffer
-			req := ed.ExportPages(d.ctx, &buf, []int{page}, pdf.SaveOptions{}, func(expErr error) {
+			req := ed.ExportPages(d.ctx, tmp, []int{page}, pdf.SaveOptions{}, func(expErr error) {
 				if expErr != nil {
 					d.saving = false
 					d.readErr.Set(expErr)
+					go cleanupTempFile(tmp)
 					return
 				}
-				data := bytes.Clone(buf.Bytes())
 				go func() {
-					writeErr := writeFileAtomic(target, data)
+					tmpPath := tmp.Name()
+					err := syncAndCloseTempFile(tmp, mode)
+					if err == nil {
+						if err = os.Rename(tmpPath, realTarget); err != nil {
+							_ = os.Remove(tmpPath)
+						}
+					}
 					window.Update(func() {
 						d.saving = false
-						if writeErr != nil {
-							d.readErr.Set(writeErr)
-						}
+						d.runEdit(err)
 					})
 				}()
 			})
 			if req == 0 {
 				d.saving = false
+				go cleanupTempFile(tmp)
 			}
 		})
 	}()
 }
 
+func prepareAtomicTempFile(target string) (realTarget string, mode fs.FileMode, tmp *os.File, err error) {
+	realTarget = resolveSaveTarget(target)
+	mode = 0o644
+	if info, statErr := os.Stat(realTarget); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	tmp, err = os.CreateTemp(filepath.Dir(realTarget), ".mygo-pdf-*.tmp")
+	if err != nil {
+		return "", 0, nil, err
+	}
+	return realTarget, mode, tmp, nil
+}
+
+func resolveSaveTarget(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		return filepath.Join(dir, filepath.Base(path))
+	}
+	return filepath.Clean(path)
+}
+
+func sameFilePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(ia, ib)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func syncAndCloseTempFile(tmp *os.File, mode fs.FileMode) error {
+	path := tmp.Name()
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if syncErr != nil {
+		_ = os.Remove(path)
+		return syncErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return closeErr
+	}
+	_ = os.Chmod(path, mode)
+	return nil
+}
+
+func cleanupTempFile(tmp *os.File) {
+	if tmp == nil {
+		return
+	}
+	path := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(path)
+}
+
 func systemFontResolver() func(family, sample string) ([]byte, error) {
 	var once sync.Once
 	var cached []byte
-	return func(_, _ string) ([]byte, error) {
+	return func(family, sample string) ([]byte, error) {
+		if family == "" && !hasNonASCII(sample) {
+			return nil, nil
+		}
 		once.Do(func() {
 			for _, p := range systemFontCandidates() {
 				if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
@@ -577,6 +895,15 @@ func systemFontResolver() func(family, sample string) ([]byte, error) {
 		})
 		return cached, nil
 	}
+}
+
+func hasNonASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func systemFontCandidates() []string {
@@ -592,47 +919,11 @@ func systemFontCandidates() []string {
 			`C:\Windows\Fonts\arialuni.ttf`,
 		}
 	default:
+		// PDFium FPDFText_LoadFont requires standalone TrueType (.ttf), not .ttc collections.
 		return []string{
-			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 			"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
-			"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+			"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
 			"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 		}
 	}
-}
-
-func writeTempFile(path string, data []byte) (string, error) {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".mygo-pdf-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	return tmpPath, nil
-}
-
-func writeFileAtomic(path string, data []byte) error {
-	tmpPath, err := writeTempFile(path, data)
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
 }

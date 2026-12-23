@@ -2,6 +2,8 @@ package pdfium
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"math"
@@ -21,6 +23,7 @@ const (
 	AnnotFreeText  AnnotationSubtype = 3
 	AnnotLine      AnnotationSubtype = 4
 	AnnotSquare    AnnotationSubtype = 5
+	AnnotCircle    AnnotationSubtype = 6
 	AnnotHighlight AnnotationSubtype = 9
 	AnnotUnderline AnnotationSubtype = 10
 	AnnotStrikeout AnnotationSubtype = 12
@@ -65,34 +68,42 @@ type Annotation struct {
 	LineEnd     PagePoint
 	HasLine     bool
 	Arrow       bool
+	IsImage     bool
+	Image       image.Image
+	ImageData   []byte
 	Editable    bool
 }
 
-// FontResolver optionally returns TTF/OTF bytes for Unicode/CJK text rendering.
+// FontResolver optionally returns standalone TrueType (.ttf) font bytes for
+// Unicode/CJK text rendering. Returning a non-nil error fails the text operation.
 type FontResolver func(family, sample string) ([]byte, error)
 
 // ListAnnotations reads editable and display annotations on a 0-based page.
-func (e *Engine) ListAnnotations(ctx context.Context, doc *Document, pageIndex int) ([]Annotation, error) {
-	if doc == nil || doc.handle == 0 {
+func (e *Engine) ListAnnotations(ctx context.Context, doc *Document, pageIndex int) (list []Annotation, err error) {
+	if doc == nil {
 		return nil, ErrInvalidPDF
-	}
-	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
-		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, pageIndex+1)
 	}
 	if e.getAnnotCount == nil || e.getAnnot == nil || e.closeAnnot == nil || e.annotSubtype == nil || e.annotGetRect == nil {
 		return nil, fmt.Errorf("%w: PDFium annotations unavailable", ErrUnsupported)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 {
+		return nil, ErrInvalidPDF
+	}
+	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
+		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, pageIndex+1)
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	doc.startRead(ctx)
-	list, err := e.listAnnotationsLocked(ctx, doc, pageIndex)
-	if readErr := doc.finishRead(); readErr != nil {
-		return nil, readErr
-	}
-	return list, err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			list, err = nil, readErr
+		}
+	}()
+	return e.listAnnotationsLocked(ctx, doc, pageIndex)
 }
 
 func (e *Engine) listAnnotationsLocked(ctx context.Context, doc *Document, pageIndex int) ([]Annotation, error) {
@@ -205,28 +216,45 @@ func (e *Engine) readAnnotGeometry(annot uintptr, tr PageTransform, a *Annotatio
 	case AnnotStamp:
 		switch e.annotString(annot, "Subj") {
 		case "mygo-arrow":
+			a.Subtype = AnnotLine
 			a.Arrow = true
-			if x0, y0, x1, y1, ok := parseFourFloats(e.annotString(annot, "mygo_line_pdf")); ok {
-				a.LineStart = tr.PDFToPage(x0, y0)
-				a.LineEnd = tr.PDFToPage(x1, y1)
-				a.HasLine = true
-			} else if x0, y0, x1, y1, ok := parseFourFloats(e.annotString(annot, "mygo_line")); ok {
-				a.LineStart = PagePoint{X: x0, Y: y0}
-				a.LineEnd = PagePoint{X: x1, Y: y1}
-				a.HasLine = true
+			e.readStampLine(annot, tr, a)
+		case "mygo-line":
+			a.Subtype = AnnotLine
+			a.Arrow = false
+			e.readStampLine(annot, tr, a)
+		case "mygo-rect":
+			a.Subtype = AnnotSquare
+			if a.StrokeWidth <= 0 {
+				a.StrokeWidth = parseFloatString(e.annotString(annot, "mygo_width"))
 			}
+		case "mygo-circle":
+			a.Subtype = AnnotCircle
 			if a.StrokeWidth <= 0 {
 				a.StrokeWidth = parseFloatString(e.annotString(annot, "mygo_width"))
 			}
 		case "mygo-textbox":
 			a.Subtype = AnnotFreeText
+		case "mygo-image":
+			a.IsImage = true
 		}
+	}
+}
+
+func (e *Engine) readStampLine(annot uintptr, tr PageTransform, a *Annotation) {
+	if x0, y0, x1, y1, ok := parseFourFloats(e.annotString(annot, "mygo_line_pdf")); ok {
+		a.LineStart = tr.PDFToPage(x0, y0)
+		a.LineEnd = tr.PDFToPage(x1, y1)
+		a.HasLine = true
+	}
+	if a.StrokeWidth <= 0 {
+		a.StrokeWidth = parseFloatString(e.annotString(annot, "mygo_width"))
 	}
 }
 
 func isEditableSubtype(st AnnotationSubtype) bool {
 	switch st {
-	case AnnotText, AnnotFreeText, AnnotLine, AnnotSquare,
+	case AnnotText, AnnotFreeText, AnnotLine, AnnotSquare, AnnotCircle,
 		AnnotHighlight, AnnotUnderline, AnnotStrikeout, AnnotStamp, AnnotInk:
 		return true
 	default:
@@ -234,29 +262,63 @@ func isEditableSubtype(st AnnotationSubtype) bool {
 	}
 }
 
-// AddAnnotation creates a new annotation on pageIndex and returns its stored ID.
-func (e *Engine) AddAnnotation(ctx context.Context, doc *Document, pageIndex int, spec Annotation, resolver FontResolver) error {
-	if err := e.checkAnnotEdit(doc, pageIndex); err != nil {
-		return err
+// AddAnnotation creates a new annotation on pageIndex and persists its stored ID.
+func (e *Engine) AddAnnotation(ctx context.Context, doc *Document, pageIndex int, spec Annotation, resolver FontResolver) (err error) {
+	if doc == nil {
+		return ErrInvalidPDF
 	}
 	var fontData []byte
 	if spec.Subtype == AnnotFreeText {
-		fontData = resolveFontBytes(spec.FontFamily, spec.Contents, resolver)
+		if fontData, err = resolveFontBytes(spec.FontFamily, spec.Contents, resolver); err != nil {
+			return err
+		}
+	}
+	var prepImg preparedImage
+	if spec.IsImage {
+		if prepImg, err = e.prepareAnnotImage(spec); err != nil {
+			return err
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err = e.checkAnnotEditLocked(doc, pageIndex); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	doc.startRead(ctx)
-	err := e.addAnnotationLocked(doc, pageIndex, spec, fontData)
-	if readErr := doc.finishRead(); readErr != nil && err == nil {
-		err = readErr
-	}
-	return err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			err = readErr
+		}
+	}()
+	return e.addAnnotationLocked(doc, pageIndex, spec, fontData, prepImg)
 }
 
-func (e *Engine) addAnnotationLocked(doc *Document, pageIndex int, spec Annotation, fontData []byte) error {
+func (e *Engine) prepareAnnotImage(spec Annotation) (preparedImage, error) {
+	if isJPEGBytes(spec.ImageData) && e.imageLoadJpegInline != nil {
+		return preparedImage{jpeg: spec.ImageData}, nil
+	}
+	if spec.Image == nil {
+		return preparedImage{}, fmt.Errorf("image annotation requires an image")
+	}
+	return prepareImagePixels(spec.Image)
+}
+
+func (e *Engine) stampBackedSubtype(spec Annotation) bool {
+	if e.annotObjSupported == nil || e.annotObjSupported(int32(AnnotStamp)) == 0 {
+		return false
+	}
+	if spec.IsImage || spec.Arrow || spec.Subtype == AnnotLine || spec.Subtype == AnnotFreeText {
+		return true
+	}
+	// Object-backed Stamp gives Square and Circle true independent stroke & fill alpha
+	// (PDFium's FPDFAnnot_SetAP cannot express separate stroke/fill opacity).
+	return spec.Subtype == AnnotSquare || spec.Subtype == AnnotCircle
+}
+
+func (e *Engine) addAnnotationLocked(doc *Document, pageIndex int, spec Annotation, fontData []byte, prepImg preparedImage) error {
 	page, release := e.acquirePage(doc, pageIndex)
 	if page == 0 {
 		return fmt.Errorf("cannot load page %d", pageIndex+1)
@@ -265,10 +327,7 @@ func (e *Engine) addAnnotationLocked(doc *Document, pageIndex int, spec Annotati
 
 	tr := e.pageTransform(doc, page, pageIndex)
 	subtype := spec.Subtype
-	if spec.Arrow || (subtype == AnnotFreeText && e.annotObjSupported != nil && e.annotObjSupported(int32(AnnotStamp)) != 0) {
-		// Store arrows and text boxes as object-backed Stamp annotations so vector
-		// arrowheads and embedded/Unicode text render identically across PDFium,
-		// Preview, and browser viewers, and flatten cleanly.
+	if e.stampBackedSubtype(spec) {
 		subtype = AnnotStamp
 	}
 	createdIdx := e.getAnnotCount(page)
@@ -277,7 +336,7 @@ func (e *Engine) addAnnotationLocked(doc *Document, pageIndex int, spec Annotati
 		return fmt.Errorf("PDFium cannot create annotation subtype %d", subtype)
 	}
 
-	if err := e.populateAnnot(doc, annot, tr, spec, subtype, fontData); err != nil {
+	if err := e.populateAnnot(doc, annot, tr, spec, subtype, fontData, prepImg, false); err != nil {
 		e.closeAnnot(annot)
 		e.removeAnnot(page, createdIdx)
 		return err
@@ -286,35 +345,44 @@ func (e *Engine) addAnnotationLocked(doc *Document, pageIndex int, spec Annotati
 		e.annotSetFlags(annot, annotFlagPrint)
 	}
 	e.closeAnnot(annot)
-	if e.generateContent != nil {
-		e.generateContent(page)
-	}
 	return nil
 }
 
 // UpdateAnnotation updates an existing annotation identified by its /NM ID.
-func (e *Engine) UpdateAnnotation(ctx context.Context, doc *Document, pageIndex int, spec Annotation, resolver FontResolver) error {
-	if err := e.checkAnnotEdit(doc, pageIndex); err != nil {
-		return err
+func (e *Engine) UpdateAnnotation(ctx context.Context, doc *Document, pageIndex int, spec Annotation, resolver FontResolver) (err error) {
+	if doc == nil {
+		return ErrInvalidPDF
 	}
 	var fontData []byte
 	if spec.Subtype == AnnotFreeText {
-		fontData = resolveFontBytes(spec.FontFamily, spec.Contents, resolver)
+		if fontData, err = resolveFontBytes(spec.FontFamily, spec.Contents, resolver); err != nil {
+			return err
+		}
+	}
+	var prepImg preparedImage
+	if spec.IsImage && (spec.Image != nil || len(spec.ImageData) > 0) {
+		if prepImg, err = e.prepareAnnotImage(spec); err != nil {
+			return err
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err = e.checkAnnotEditLocked(doc, pageIndex); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	doc.startRead(ctx)
-	err := e.updateAnnotationLocked(doc, pageIndex, spec, fontData)
-	if readErr := doc.finishRead(); readErr != nil && err == nil {
-		err = readErr
-	}
-	return err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			err = readErr
+		}
+	}()
+	return e.updateAnnotationLocked(doc, pageIndex, spec, fontData, prepImg)
 }
 
-func (e *Engine) updateAnnotationLocked(doc *Document, pageIndex int, spec Annotation, fontData []byte) error {
+func (e *Engine) updateAnnotationLocked(doc *Document, pageIndex int, spec Annotation, fontData []byte, prepImg preparedImage) error {
 	page, release := e.acquirePage(doc, pageIndex)
 	if page == 0 {
 		return fmt.Errorf("cannot load page %d", pageIndex+1)
@@ -326,27 +394,47 @@ func (e *Engine) updateAnnotationLocked(doc *Document, pageIndex int, spec Annot
 	if idx < 0 {
 		return fmt.Errorf("%w: annotation %q", ErrNotFound, spec.ID)
 	}
-	defer e.closeAnnot(annot)
-
 	subtype := AnnotationSubtype(e.annotSubtype(annot))
-	if err := e.populateAnnot(doc, annot, tr, spec, subtype, fontData); err != nil {
-		return err
+
+	// When a text-markup annotation's quad count shrinks, PDFium offers no way to
+	// truncate AttachmentPoints; recreate the annotation cleanly to avoid ghost quads.
+	if (subtype == AnnotHighlight || subtype == AnnotUnderline || subtype == AnnotStrikeout) &&
+		e.annotCountQuads != nil && len(spec.Quads) > 0 && len(spec.Quads) < int(e.annotCountQuads(annot)) {
+		flags := annotFlagPrint
+		if e.annotGetFlags != nil {
+			flags = e.annotGetFlags(annot)
+		}
+		e.closeAnnot(annot)
+		if e.removeAnnot(page, int32(idx)) == 0 {
+			return fmt.Errorf("PDFium failed to replace markup annotation %q", spec.ID)
+		}
+		createdIdx := e.getAnnotCount(page)
+		fresh := e.createAnnot(page, int32(subtype))
+		if fresh == 0 {
+			return fmt.Errorf("PDFium failed to recreate markup annotation %q", spec.ID)
+		}
+		if err := e.populateAnnot(doc, fresh, tr, spec, subtype, fontData, prepImg, false); err != nil {
+			e.closeAnnot(fresh)
+			e.removeAnnot(page, createdIdx)
+			return err
+		}
+		if e.annotSetFlags != nil {
+			e.annotSetFlags(fresh, flags)
+		}
+		e.closeAnnot(fresh)
+		return nil
 	}
-	if e.generateContent != nil {
-		e.generateContent(page)
-	}
-	return nil
+
+	defer e.closeAnnot(annot)
+	return e.populateAnnot(doc, annot, tr, spec, subtype, fontData, prepImg, true)
 }
 
 // RenderWithoutAnnotation renders a page with one annotation temporarily marked
 // Hidden while holding the native lock continuously (non-progressive) so no
 // concurrent caller can observe the temporary flag or freed handle.
 func (e *Engine) RenderWithoutAnnotation(ctx context.Context, doc *Document, key render.Key, annotID string) (pixels *image.RGBA, err error) {
-	if doc == nil || doc.handle == 0 {
+	if doc == nil {
 		return nil, ErrInvalidPDF
-	}
-	if key.Page < 0 || key.Page >= len(doc.Pages) {
-		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, key.Page+1)
 	}
 	if !acquireRenderSlot(ctx, false) {
 		return nil, ctx.Err()
@@ -354,7 +442,13 @@ func (e *Engine) RenderWithoutAnnotation(ctx context.Context, doc *Document, key
 	defer releaseRenderSlot(false)
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 {
+		return nil, ErrInvalidPDF
+	}
+	if key.Page < 0 || key.Page >= len(doc.Pages) {
+		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, key.Page+1)
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	doc.startRead(ctx)
@@ -387,21 +481,25 @@ func (e *Engine) RenderWithoutAnnotation(ctx context.Context, doc *Document, key
 }
 
 // DeleteAnnotation removes the annotation identified by id on pageIndex.
-func (e *Engine) DeleteAnnotation(ctx context.Context, doc *Document, pageIndex int, id string) error {
-	if err := e.checkAnnotEdit(doc, pageIndex); err != nil {
-		return err
+func (e *Engine) DeleteAnnotation(ctx context.Context, doc *Document, pageIndex int, id string) (err error) {
+	if doc == nil {
+		return ErrInvalidPDF
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err = e.checkAnnotEditLocked(doc, pageIndex); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	doc.startRead(ctx)
-	err := e.deleteAnnotationLocked(doc, pageIndex, id)
-	if readErr := doc.finishRead(); readErr != nil && err == nil {
-		err = readErr
-	}
-	return err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			err = readErr
+		}
+	}()
+	return e.deleteAnnotationLocked(doc, pageIndex, id)
 }
 
 func (e *Engine) deleteAnnotationLocked(doc *Document, pageIndex int, id string) error {
@@ -419,13 +517,10 @@ func (e *Engine) deleteAnnotationLocked(doc *Document, pageIndex int, id string)
 	if e.removeAnnot(page, int32(idx)) == 0 {
 		return fmt.Errorf("PDFium failed to remove annotation %q", id)
 	}
-	if e.generateContent != nil {
-		e.generateContent(page)
-	}
 	return nil
 }
 
-func (e *Engine) checkAnnotEdit(doc *Document, pageIndex int) error {
+func (e *Engine) checkAnnotEditLocked(doc *Document, pageIndex int) error {
 	if doc == nil || doc.handle == 0 {
 		return ErrInvalidPDF
 	}
@@ -442,17 +537,48 @@ func (e *Engine) checkAnnotEdit(doc *Document, pageIndex int) error {
 	return nil
 }
 
-func (e *Engine) populateAnnot(doc *Document, annot uintptr, tr PageTransform, spec Annotation, subtype AnnotationSubtype, fontData []byte) error {
-	if spec.ID != "" {
+func isSyntheticFallbackID(id string) bool {
+	return strings.HasPrefix(id, "pdf:")
+}
+
+func (e *Engine) isPreservedAppearanceAnnot(annot uintptr, subtype AnnotationSubtype, spec Annotation, updating bool) bool {
+	if !updating {
+		return false
+	}
+	switch subtype {
+	case AnnotLine:
+		// Native PDF /Line annotations have no FPDFAnnot_SetLine API; keep /AP intact.
+		return true
+	case AnnotStamp:
+		subj := e.annotString(annot, "Subj")
+		if subj == "mygo-image" {
+			return spec.Image == nil && len(spec.ImageData) == 0
+		}
+		// External third-party Stamp annotations: preserve their appearance stream on move/resize.
+		return subj != "mygo-arrow" && subj != "mygo-line" && subj != "mygo-rect" && subj != "mygo-circle" && subj != "mygo-textbox"
+	default:
+		return false
+	}
+}
+
+func (e *Engine) populateAnnot(doc *Document, annot uintptr, tr PageTransform, spec Annotation, subtype AnnotationSubtype, fontData []byte, prepImg preparedImage, updating bool) error {
+	if spec.ID != "" && !isSyntheticFallbackID(spec.ID) {
 		e.setAnnotString(annot, "NM", spec.ID)
 	}
 	rect := spec.Rect
 	if rect.W <= 0 || rect.H <= 0 {
 		rect = boundingRectFromSpec(spec)
 	}
+	spec.Rect = rect
 	pdfR := tr.RectToPDF(rect)
 	if e.annotSetRect(annot, &pdfR) == 0 {
 		return fmt.Errorf("PDFium failed to set annotation rect")
+	}
+	if e.isPreservedAppearanceAnnot(annot, subtype, spec, updating) {
+		if spec.Contents != "" {
+			e.setAnnotString(annot, "Contents", spec.Contents)
+		}
+		return nil
 	}
 	// Clear existing /AP before FPDFAnnot_SetColor because PDFium refuses color
 	// writes on annotations that already carry an appearance stream.
@@ -464,8 +590,7 @@ func (e *Engine) populateAnnot(doc *Document, annot uintptr, tr PageTransform, s
 		if spec.HasInterior && spec.Interior.A > 0 {
 			e.annotSetColor(annot, annotColorInterior, uint32(spec.Interior.R), uint32(spec.Interior.G), uint32(spec.Interior.B), uint32(spec.Interior.A))
 		}
-		// Write stroke color after interior color so /CA reflects the primary color's
-		// alpha (never pass alpha=0 for interior, which would zero /CA on the whole annot).
+		// Write stroke color after interior color so /CA reflects the primary color's alpha.
 		if spec.Color.A > 0 {
 			e.annotSetColor(annot, annotColorStroke, uint32(spec.Color.R), uint32(spec.Color.G), uint32(spec.Color.B), uint32(spec.Color.A))
 		}
@@ -476,10 +601,10 @@ func (e *Engine) populateAnnot(doc *Document, annot uintptr, tr PageTransform, s
 	if spec.Contents != "" || subtype == AnnotText || subtype == AnnotFreeText || spec.Subtype == AnnotFreeText {
 		e.setAnnotString(annot, "Contents", spec.Contents)
 	}
-	return e.populateAnnotGeometry(doc, annot, tr, spec, subtype, pdfR, fontData)
+	return e.populateAnnotGeometry(doc, annot, tr, spec, subtype, pdfR, fontData, prepImg)
 }
 
-func (e *Engine) populateAnnotGeometry(doc *Document, annot uintptr, tr PageTransform, spec Annotation, subtype AnnotationSubtype, pdfR pdfRect, fontData []byte) error {
+func (e *Engine) populateAnnotGeometry(doc *Document, annot uintptr, tr PageTransform, spec Annotation, subtype AnnotationSubtype, pdfR pdfRect, fontData []byte, prepImg preparedImage) error {
 	switch subtype {
 	case AnnotHighlight, AnnotUnderline, AnnotStrikeout:
 		if e.annotAppendQuad == nil {
@@ -497,7 +622,6 @@ func (e *Engine) populateAnnotGeometry(doc *Document, annot uintptr, tr PageTran
 				e.annotAppendQuad(annot, &pq)
 			}
 		}
-		// Clear custom /AP so PDFium regenerates markup appearance from quads and color.
 		if e.annotSetAP != nil {
 			e.annotSetAP(annot, annotAPNormal, nil)
 		}
@@ -520,34 +644,145 @@ func (e *Engine) populateAnnotGeometry(doc *Document, annot uintptr, tr PageTran
 		}
 	case AnnotSquare:
 		if e.annotSetAP != nil {
-			// Explicit /AP ensures Square renders and flattens consistently even when
-			// Interior is cleared; /CA from annotSetColor still modulates translucency.
 			ap := buildSquareAP(pdfR, spec)
+			u16 := encodeUTF16(ap)
+			e.annotSetAP(annot, annotAPNormal, &u16[0])
+		}
+	case AnnotCircle:
+		if e.annotSetAP != nil {
+			ap := buildCircleAP(pdfR, spec)
 			u16 := encodeUTF16(ap)
 			e.annotSetAP(annot, annotAPNormal, &u16[0])
 		}
 	case AnnotFreeText:
 		return e.applyFreeTextAppearance(doc, annot, tr, spec, pdfR, fontData)
 	case AnnotStamp:
-		if spec.Arrow {
-			return e.applyArrowAppearance(annot, tr, spec)
-		}
-		if spec.Subtype == AnnotFreeText || e.annotString(annot, "Subj") == "mygo-textbox" {
-			return e.applyFreeTextAppearance(doc, annot, tr, spec, pdfR, fontData)
-		}
+		return e.populateStampGeometry(doc, annot, tr, spec, pdfR, fontData, prepImg)
 	}
 	return nil
 }
 
-func (e *Engine) applyArrowAppearance(annot uintptr, tr PageTransform, spec Annotation) error {
-	e.setAnnotString(annot, "Subj", "mygo-arrow")
+func (e *Engine) populateStampGeometry(doc *Document, annot uintptr, tr PageTransform, spec Annotation, pdfR pdfRect, fontData []byte, prepImg preparedImage) error {
+	subj := e.annotString(annot, "Subj")
+	switch {
+	case spec.IsImage || subj == "mygo-image":
+		return e.applyImageStampAppearance(doc, annot, tr, spec, prepImg)
+	case spec.Arrow || subj == "mygo-arrow":
+		return e.applyLineAppearance(annot, tr, spec, true)
+	case spec.Subtype == AnnotLine || subj == "mygo-line":
+		return e.applyLineAppearance(annot, tr, spec, false)
+	case spec.Subtype == AnnotSquare || subj == "mygo-rect":
+		return e.applyRectStampAppearance(annot, pdfR, spec)
+	case spec.Subtype == AnnotCircle || subj == "mygo-circle":
+		return e.applyCircleStampAppearance(annot, pdfR, spec)
+	case spec.Subtype == AnnotFreeText || subj == "mygo-textbox":
+		return e.applyFreeTextAppearance(doc, annot, tr, spec, pdfR, fontData)
+	}
+	return nil
+}
+
+func (e *Engine) applyImageStampAppearance(doc *Document, annot uintptr, tr PageTransform, spec Annotation, prepImg preparedImage) error {
+	e.setAnnotString(annot, "Subj", "mygo-image")
+	if e.annotAppendObj == nil || e.newImageObj == nil || e.imageSetMatrix == nil || e.objDestroy == nil {
+		return fmt.Errorf("%w: PDFium image stamp unavailable", ErrUnsupported)
+	}
+	imgObj, err := e.createImageObjectLocked(doc, tr, spec.Rect, prepImg)
+	if err != nil {
+		return err
+	}
+	if e.annotAppendObj(annot, imgObj) == 0 {
+		e.objDestroy(imgObj)
+		return fmt.Errorf("PDFium failed to attach image to stamp annotation")
+	}
+	return nil
+}
+
+func (e *Engine) applyRectStampAppearance(annot uintptr, pdfR pdfRect, spec Annotation) error {
+	e.setAnnotString(annot, "Subj", "mygo-rect")
+	lw := max(float32(1), spec.StrokeWidth)
+	e.setAnnotString(annot, "mygo_width", fmt.Sprintf("%.3f", lw))
+	if e.annotAppendObj == nil || e.createRectObj == nil || e.pathDrawMode == nil || e.objDestroy == nil {
+		return nil
+	}
+	inset := float32(0)
+	if spec.Color.A > 0 {
+		inset = lw / 2
+	}
+	rw := max(float32(0.5), (pdfR.right-pdfR.left)-2*inset)
+	rh := max(float32(0.5), (pdfR.top-pdfR.bottom)-2*inset)
+	obj := e.createRectObj(pdfR.left+inset, pdfR.bottom+inset, rw, rh)
+	if obj == 0 {
+		return nil
+	}
+	e.styleShapeObject(obj, spec, lw)
+	if e.annotAppendObj(annot, obj) == 0 {
+		e.objDestroy(obj)
+	}
+	return nil
+}
+
+func (e *Engine) applyCircleStampAppearance(annot uintptr, pdfR pdfRect, spec Annotation) error {
+	e.setAnnotString(annot, "Subj", "mygo-circle")
+	lw := max(float32(1), spec.StrokeWidth)
+	e.setAnnotString(annot, "mygo_width", fmt.Sprintf("%.3f", lw))
+	if e.annotAppendObj == nil || e.createPath == nil || e.pathBezierTo == nil || e.pathDrawMode == nil || e.objDestroy == nil {
+		return nil
+	}
+	inset := float32(0)
+	if spec.Color.A > 0 {
+		inset = lw / 2
+	}
+	cx := (pdfR.left + pdfR.right) / 2
+	cy := (pdfR.bottom + pdfR.top) / 2
+	rx := max(float32(0.5), (pdfR.right-pdfR.left)/2-inset)
+	ry := max(float32(0.5), (pdfR.top-pdfR.bottom)/2-inset)
+	const k = float32(0.55228475)
+	kx, ky := rx*k, ry*k
+	path := e.createPath(cx+rx, cy)
+	if path == 0 {
+		return nil
+	}
+	e.pathBezierTo(path, cx+rx, cy+ky, cx+kx, cy+ry, cx, cy+ry)
+	e.pathBezierTo(path, cx-kx, cy+ry, cx-rx, cy+ky, cx-rx, cy)
+	e.pathBezierTo(path, cx-rx, cy-ky, cx-kx, cy-ry, cx, cy-ry)
+	e.pathBezierTo(path, cx+kx, cy-ry, cx+rx, cy-ky, cx+rx, cy)
+	if e.pathClose != nil {
+		e.pathClose(path)
+	}
+	e.styleShapeObject(path, spec, lw)
+	if e.annotAppendObj(annot, path) == 0 {
+		e.objDestroy(path)
+	}
+	return nil
+}
+
+func (e *Engine) styleShapeObject(obj uintptr, spec Annotation, lw float32) {
+	fillMode := pathFillNone
+	if spec.HasInterior && spec.Interior.A > 0 && e.objSetFill != nil {
+		e.objSetFill(obj, uint32(spec.Interior.R), uint32(spec.Interior.G), uint32(spec.Interior.B), uint32(spec.Interior.A))
+		fillMode = pathFillAlternate
+	}
+	strokeFlag := int32(0)
+	if spec.Color.A > 0 && e.objSetStroke != nil && e.objSetStrokeW != nil {
+		e.objSetStroke(obj, uint32(spec.Color.R), uint32(spec.Color.G), uint32(spec.Color.B), uint32(spec.Color.A))
+		e.objSetStrokeW(obj, lw)
+		strokeFlag = 1
+	}
+	e.pathDrawMode(obj, fillMode, strokeFlag)
+}
+
+func (e *Engine) applyLineAppearance(annot uintptr, tr PageTransform, spec Annotation, withArrow bool) error {
+	if withArrow {
+		e.setAnnotString(annot, "Subj", "mygo-arrow")
+	} else {
+		e.setAnnotString(annot, "Subj", "mygo-line")
+	}
 	x0, y0 := tr.PageToPDF(spec.LineStart)
 	x1, y1 := tr.PageToPDF(spec.LineEnd)
 	// Persist PDF user-space endpoints so page rotations and crops keep hit-testing and handles aligned.
 	e.setAnnotString(annot, "mygo_line_pdf", fmt.Sprintf("%.3f,%.3f,%.3f,%.3f", x0, y0, x1, y1))
 	width := max(float32(1), spec.StrokeWidth)
 	e.setAnnotString(annot, "mygo_width", fmt.Sprintf("%.3f", width))
-	e.clearAnnotObjects(annot)
 	if e.annotAppendObj == nil || e.createPath == nil || e.pathMoveTo == nil || e.pathLineTo == nil ||
 		e.objSetStroke == nil || e.objSetStrokeW == nil || e.pathDrawMode == nil || e.objDestroy == nil {
 		return nil
@@ -557,22 +792,30 @@ func (e *Engine) applyArrowAppearance(annot uintptr, tr PageTransform, spec Anno
 		return nil
 	}
 	e.pathLineTo(path, x1, y1)
-	// Add two arrowhead barbs at 28 degrees from the shaft.
-	dx, dy := float64(x1-x0), float64(y1-y0)
-	if length := math.Hypot(dx, dy); length > 1e-3 {
-		angle := math.Atan2(dy, dx)
-		head := max(8.0, float64(width)*4.0)
-		spread := 28.0 * math.Pi / 180.0
-		lx := x1 - float32(head*math.Cos(angle-spread))
-		ly := y1 - float32(head*math.Sin(angle-spread))
-		rx := x1 - float32(head*math.Cos(angle+spread))
-		ry := y1 - float32(head*math.Sin(angle+spread))
-		e.pathMoveTo(path, lx, ly)
-		e.pathLineTo(path, x1, y1)
-		e.pathLineTo(path, rx, ry)
+	if withArrow {
+		// Add two arrowhead barbs at 28 degrees from the shaft.
+		dx, dy := float64(x1-x0), float64(y1-y0)
+		if length := math.Hypot(dx, dy); length > 1e-3 {
+			angle := math.Atan2(dy, dx)
+			head := max(8.0, float64(width)*4.0)
+			spread := 28.0 * math.Pi / 180.0
+			lx := x1 - float32(head*math.Cos(angle-spread))
+			ly := y1 - float32(head*math.Sin(angle-spread))
+			rx := x1 - float32(head*math.Cos(angle+spread))
+			ry := y1 - float32(head*math.Sin(angle+spread))
+			e.pathMoveTo(path, lx, ly)
+			e.pathLineTo(path, x1, y1)
+			e.pathLineTo(path, rx, ry)
+		}
 	}
 	e.objSetStroke(path, uint32(spec.Color.R), uint32(spec.Color.G), uint32(spec.Color.B), uint32(spec.Color.A))
 	e.objSetStrokeW(path, width)
+	if e.objSetLineCap != nil {
+		e.objSetLineCap(path, 1) // FPDF_LINECAP_ROUND
+	}
+	if e.objSetLineJoin != nil {
+		e.objSetLineJoin(path, 1) // FPDF_LINEJOIN_ROUND
+	}
 	e.pathDrawMode(path, pathFillNone, 1)
 	if e.annotAppendObj(annot, path) == 0 {
 		e.objDestroy(path)
@@ -599,11 +842,12 @@ func (e *Engine) applyFreeTextAppearance(doc *Document, annot uintptr, tr PageTr
 
 	if e.annotObjSupported != nil && e.annotObjSupported(int32(actualSubtype)) != 0 &&
 		e.createTextObj != nil && e.textSetText != nil && e.annotAppendObj != nil &&
-		e.objSetFill != nil && e.objTransform != nil && e.objDestroy != nil && e.closeFont != nil {
-		e.clearAnnotObjects(annot)
-		font := e.loadTextFont(doc, fontData)
+		e.objSetFill != nil && e.objTransform != nil && e.objDestroy != nil {
+		font, err := e.loadCachedTextFont(doc, fontData)
+		if err != nil {
+			return err
+		}
 		if font != 0 {
-			defer e.closeFont(font)
 			e.appendFreeTextContent(doc, annot, tr, spec, pdfR, font, size)
 			return nil
 		}
@@ -617,7 +861,7 @@ func (e *Engine) applyFreeTextAppearance(doc *Document, annot uintptr, tr PageTr
 func (e *Engine) appendFreeTextContent(doc *Document, annot uintptr, tr PageTransform, spec Annotation, pdfR pdfRect, font uintptr, size float32) {
 	leading := size * 1.25
 	pad := float32(4)
-	lines := e.wrapTextLines(doc, font, size, spec.Contents, spec.Rect.W-2*pad)
+	lines := e.wrapTextLines(doc, font, size, normalizeNewlines(spec.Contents), spec.Rect.W-2*pad)
 	needH := float32(max(1, len(lines)))*leading + 2*pad
 	if needH > spec.Rect.H {
 		pageH := tr.DisplaySize().Height
@@ -628,6 +872,7 @@ func (e *Engine) appendFreeTextContent(doc *Document, annot uintptr, tr PageTran
 		pdfR = tr.RectToPDF(spec.Rect)
 		e.annotSetRect(annot, &pdfR)
 	}
+	appended := 0
 	if spec.HasInterior && spec.Interior.A > 0 && e.createRectObj != nil && e.pathDrawMode != nil {
 		bg := e.createRectObj(pdfR.left, pdfR.bottom, pdfR.right-pdfR.left, pdfR.top-pdfR.bottom)
 		if bg != 0 {
@@ -635,6 +880,8 @@ func (e *Engine) appendFreeTextContent(doc *Document, annot uintptr, tr PageTran
 			e.pathDrawMode(bg, pathFillAlternate, 0)
 			if e.annotAppendObj(annot, bg) == 0 {
 				e.objDestroy(bg)
+			} else {
+				appended++
 			}
 		}
 	}
@@ -654,6 +901,20 @@ func (e *Engine) appendFreeTextContent(doc *Document, annot uintptr, tr PageTran
 		e.transformForPageRotation(obj, tr.Rotation, float64(px), float64(py))
 		if e.annotAppendObj(annot, obj) == 0 {
 			e.objDestroy(obj)
+		} else {
+			appended++
+		}
+	}
+	// If the text box is completely empty and unfilled, append a transparent rect so
+	// PDF viewers do not render a default "Draft" rubber stamp fallback icon.
+	if appended == 0 && e.createRectObj != nil && e.pathDrawMode != nil {
+		empty := e.createRectObj(pdfR.left, pdfR.bottom, max(float32(1), pdfR.right-pdfR.left), max(float32(1), pdfR.top-pdfR.bottom))
+		if empty != 0 {
+			e.objSetFill(empty, 0, 0, 0, 0)
+			e.pathDrawMode(empty, pathFillNone, 0)
+			if e.annotAppendObj(annot, empty) == 0 {
+				e.objDestroy(empty)
+			}
 		}
 	}
 }
@@ -703,7 +964,6 @@ func wrapParagraph(para string, maxW float32, measure func(string) float32) []st
 	var lines []string
 	start := 0
 	for start < len(runes) {
-		// Binary search the longest prefix runes[start:end] fitting within maxW.
 		lo, hi := start+1, len(runes)
 		best := lo
 		for lo <= hi {
@@ -716,7 +976,6 @@ func wrapParagraph(para string, maxW float32, measure func(string) float32) []st
 			}
 		}
 		if best < len(runes) {
-			// Prefer breaking at the last whitespace within the line for Latin words.
 			if cut := lastSpaceBreak(runes[start:best]); cut > 0 {
 				lines = append(lines, strings.TrimRight(string(runes[start:start+cut]), " \t"))
 				start += cut
@@ -755,37 +1014,78 @@ func (e *Engine) transformForPageRotation(obj uintptr, rotation int, px, py floa
 }
 
 // resolveFontBytes runs the host FontResolver outside mu so disk I/O never blocks PDFium.
-func resolveFontBytes(family, sample string, resolver FontResolver) []byte {
+func resolveFontBytes(family, sample string, resolver FontResolver) ([]byte, error) {
 	if resolver == nil || (family == "" && !hasNonASCII(sample)) {
-		return nil
+		return nil, nil
 	}
 	data, err := resolver(family, sample)
-	if err != nil || len(data) == 0 {
-		return nil
+	if err != nil {
+		return nil, fmt.Errorf("resolve font %q: %w", family, err)
 	}
-	return data
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if err := validateTrueTypeFont(data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
-func (e *Engine) loadTextFont(doc *Document, fontData []byte) uintptr {
-	if len(fontData) > 0 && e.loadFont != nil {
-		if font := e.loadFont(doc.handle, &fontData[0], uint32(len(fontData)), fontTrueType, 1); font != 0 {
-			return font
+// validateTrueTypeFont verifies that data is a standalone TrueType sfnt stream
+// compatible with FPDFText_LoadFont(..., FPDF_FONT_TRUETYPE, cid=true).
+func validateTrueTypeFont(data []byte) error {
+	if len(data) < 4 {
+		return fmt.Errorf("%w: font data too short", ErrUnsupported)
+	}
+	tag := binary.BigEndian.Uint32(data[:4])
+	switch tag {
+	case 0x74746366: // 'ttcf' TrueType Collection (.ttc)
+		return fmt.Errorf("%w: TrueType collection (.ttc) fonts are not supported by PDFium; supply a standalone .ttf font", ErrUnsupported)
+	case 0x4F54544F: // 'OTTO' CFF-based OpenType (.otf)
+		return fmt.Errorf("%w: CFF OpenType (.otf) fonts are not supported by FPDF_FONT_TRUETYPE; supply a standalone .ttf font", ErrUnsupported)
+	case 0x00010000, 0x74727565: // TrueType / Apple 'true'
+		return nil
+	default:
+		return fmt.Errorf("%w: unrecognized TrueType font header 0x%08x", ErrUnsupported, tag)
+	}
+}
+
+// loadCachedTextFont caches loaded FPDF_FONT handles per document so repeated
+// FreeText / InsertText edits reuse one embedded font object instead of
+// duplicating multi-megabyte CJK fonts on every edit.
+func (e *Engine) loadCachedTextFont(doc *Document, fontData []byte) (uintptr, error) {
+	var key [32]byte
+	if len(fontData) > 0 {
+		key = sha256.Sum256(fontData)
+	}
+	if doc.fonts != nil {
+		if cached, ok := doc.fonts[key]; ok && cached != 0 {
+			return cached, nil
 		}
 	}
-	if e.loadStandardFont != nil {
+	var font uintptr
+	if len(fontData) > 0 {
+		if e.loadFont == nil {
+			return 0, fmt.Errorf("%w: FPDFText_LoadFont unavailable", ErrUnsupported)
+		}
+		font = e.loadFont(doc.handle, &fontData[0], uint32(len(fontData)), fontTrueType, 1)
+		if font == 0 {
+			return 0, fmt.Errorf("PDFium failed to load TrueType font")
+		}
+	} else if e.loadStandardFont != nil {
 		name := cString("Helvetica")
-		return e.loadStandardFont(doc.handle, &name[0])
+		font = e.loadStandardFont(doc.handle, &name[0])
+		if font == 0 {
+			return 0, fmt.Errorf("PDFium failed to load standard Helvetica font")
+		}
+	} else {
+		return 0, fmt.Errorf("%w: PDFium font loading unavailable", ErrUnsupported)
 	}
-	return 0
-}
-
-func (e *Engine) clearAnnotObjects(annot uintptr) {
-	if e.annotObjCount == nil || e.annotRemoveObj == nil {
-		return
+	if doc.fonts == nil {
+		doc.fonts = make(map[[32]byte]uintptr)
 	}
-	for n := e.annotObjCount(annot); n > 0; n-- {
-		e.annotRemoveObj(annot, n-1)
-	}
+	doc.fonts[key] = font
+	return font, nil
 }
 
 func (e *Engine) findAnnotByID(page uintptr, pageIndex int, id string) (uintptr, int) {
@@ -867,10 +1167,13 @@ func boundingRectFromSpec(spec Annotation) PageRect {
 		}
 	}
 	if spec.HasLine {
-		pad := max(float32(10), spec.StrokeWidth*4)
+		pad := max(float32(4), spec.StrokeWidth*2)
+		if spec.Arrow {
+			pad = max(float32(10), spec.StrokeWidth*4)
+		}
 		x0, x1 := min(spec.LineStart.X, spec.LineEnd.X), max(spec.LineStart.X, spec.LineEnd.X)
 		y0, y1 := min(spec.LineStart.Y, spec.LineEnd.Y), max(spec.LineStart.Y, spec.LineEnd.Y)
-		return PageRect{X: x0 - pad, Y: y0 - pad, W: (x1 - x0) + 2*pad, H: (y1 - y0) + 2*pad}
+		return PageRect{X: x0 - pad, Y: y0 - pad, W: max(1, x1-x0) + 2*pad, H: max(1, y1-y0) + 2*pad}
 	}
 	return PageRect{X: 0, Y: 0, W: 24, H: 24}
 }
@@ -884,13 +1187,63 @@ func buildSquareAP(r pdfRect, spec Annotation) string {
 	rh := max(float32(0.5), h-lw)
 	var b strings.Builder
 	b.WriteString("q\n")
-	fmt.Fprintf(&b, "%.3f w\n", lw)
-	fmt.Fprintf(&b, "%.3f %.3f %.3f RG\n", float32(spec.Color.R)/255, float32(spec.Color.G)/255, float32(spec.Color.B)/255)
-	if spec.HasInterior && spec.Interior.A > 0 {
+	if spec.Color.A > 0 && spec.Color.A < 255 {
+		b.WriteString("/GS gs\n")
+	}
+	hasStroke := spec.Color.A > 0
+	hasFill := spec.HasInterior && spec.Interior.A > 0
+	if hasStroke {
+		fmt.Fprintf(&b, "%.3f w\n", lw)
+		fmt.Fprintf(&b, "%.3f %.3f %.3f RG\n", float32(spec.Color.R)/255, float32(spec.Color.G)/255, float32(spec.Color.B)/255)
+	}
+	if hasFill {
 		fmt.Fprintf(&b, "%.3f %.3f %.3f rg\n", float32(spec.Interior.R)/255, float32(spec.Interior.G)/255, float32(spec.Interior.B)/255)
+	}
+	switch {
+	case hasFill && hasStroke:
 		fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f re B\n", r.left+inset, r.bottom+inset, rw, rh)
-	} else {
+	case hasFill:
+		fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f re f\n", r.left, r.bottom, max(float32(0.5), w), max(float32(0.5), h))
+	case hasStroke:
 		fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f re S\n", r.left+inset, r.bottom+inset, rw, rh)
+	}
+	b.WriteString("Q\n")
+	return b.String()
+}
+
+func buildCircleAP(r pdfRect, spec Annotation) string {
+	lw := max(float32(1), spec.StrokeWidth)
+	cx, cy := (r.left+r.right)/2, (r.bottom+r.top)/2
+	rx := max(float32(0.5), (r.right-r.left-lw)/2)
+	ry := max(float32(0.5), (r.top-r.bottom-lw)/2)
+	const k = float32(0.55228475)
+	kx, ky := rx*k, ry*k
+	var b strings.Builder
+	b.WriteString("q\n")
+	if spec.Color.A > 0 && spec.Color.A < 255 {
+		b.WriteString("/GS gs\n")
+	}
+	hasStroke := spec.Color.A > 0
+	hasFill := spec.HasInterior && spec.Interior.A > 0
+	if hasStroke {
+		fmt.Fprintf(&b, "%.3f w\n", lw)
+		fmt.Fprintf(&b, "%.3f %.3f %.3f RG\n", float32(spec.Color.R)/255, float32(spec.Color.G)/255, float32(spec.Color.B)/255)
+	}
+	if hasFill {
+		fmt.Fprintf(&b, "%.3f %.3f %.3f rg\n", float32(spec.Interior.R)/255, float32(spec.Interior.G)/255, float32(spec.Interior.B)/255)
+	}
+	fmt.Fprintf(&b, "%.3f %.3f m\n", cx+rx, cy)
+	fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f %.3f %.3f c\n", cx+rx, cy+ky, cx+kx, cy+ry, cx, cy+ry)
+	fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f %.3f %.3f c\n", cx-kx, cy+ry, cx-rx, cy+ky, cx-rx, cy)
+	fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f %.3f %.3f c\n", cx-rx, cy-ky, cx-kx, cy-ry, cx, cy-ry)
+	fmt.Fprintf(&b, "%.3f %.3f %.3f %.3f %.3f %.3f c h\n", cx+kx, cy-ry, cx+rx, cy-ky, cx+rx, cy)
+	switch {
+	case hasFill && hasStroke:
+		b.WriteString("B\n")
+	case hasFill:
+		b.WriteString("f\n")
+	case hasStroke:
+		b.WriteString("S\n")
 	}
 	b.WriteString("Q\n")
 	return b.String()

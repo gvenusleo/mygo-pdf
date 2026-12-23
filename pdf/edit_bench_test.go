@@ -95,18 +95,13 @@ func TestEditCJKFontResolverRoundTrip(t *testing.T) {
 
 func findSystemCJKFont() string {
 	candidates := []string{
-		"/System/Library/Fonts/STHeiti Light.ttc",
 		"/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
 		"/Library/Fonts/Arial Unicode.ttf",
-		"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+		"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
 	}
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			// Skip TTC collections because FPDFText_LoadFont expects standalone TTF/OTF.
-			if strings.HasSuffix(strings.ToLower(p), ".ttf") || strings.HasSuffix(strings.ToLower(p), ".otf") {
-				return p
-			}
+			return p
 		}
 	}
 	return ""
@@ -143,7 +138,7 @@ func BenchmarkEditInkThinning(b *testing.B) {
 }
 
 func BenchmarkEditSinglePageAnnot100Pages(b *testing.B) {
-	loader := testEngine(&testing.T{})
+	loader := testEngine(b)
 	eng, err := loader()
 	if err != nil {
 		b.Skip(err)
@@ -164,8 +159,10 @@ func BenchmarkEditSinglePageAnnot100Pages(b *testing.B) {
 	if err := eng.AddAnnotation(b.Context(), doc, 0, pdfSpec, nil); err != nil {
 		b.Fatal(err)
 	}
+	iter := 0
 	for b.Loop() {
-		pdfSpec.Rect.X = 30 + float32(b.N%20)
+		pdfSpec.Rect.X = 30 + float32(iter%20)
+		iter++
 		if err := eng.UpdateAnnotation(b.Context(), doc, 0, pdfSpec, nil); err != nil {
 			b.Fatal(err)
 		}
@@ -173,7 +170,7 @@ func BenchmarkEditSinglePageAnnot100Pages(b *testing.B) {
 }
 
 func BenchmarkEditSaveFullVsIncremental(b *testing.B) {
-	loader := testEngine(&testing.T{})
+	loader := testEngine(b)
 	eng, err := loader()
 	if err != nil {
 		b.Skip(err)

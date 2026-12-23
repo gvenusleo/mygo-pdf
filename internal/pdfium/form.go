@@ -3,7 +3,9 @@ package pdfium
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
+	"unicode/utf16"
 )
 
 // FormFieldType matches PDFium's FPDF_FORMFIELD_* constants.
@@ -24,24 +26,27 @@ const formFlagReadOnly = 1 << 0
 
 // FormField describes an interactive AcroForm widget on a 0-based page.
 type FormField struct {
-	Name     string
-	Label    string
-	Page     int
-	Index    int // widget annotation index on page
-	Type     FormFieldType
-	Rect     PageRect
-	Value    string
-	Checked  bool
-	Options  []string
-	Selected []int
-	ReadOnly bool
+	Name        string
+	Label       string
+	ExportValue string
+	Page        int
+	Index       int // widget annotation index on page
+	Type        FormFieldType
+	Rect        PageRect
+	Value       string
+	Checked     bool
+	Options     []string
+	Selected    []int
+	ReadOnly    bool
 }
 
 // FormFieldValue specifies a value update for a form field.
 type FormFieldValue struct {
-	Text        *string
-	Checked     *bool
-	OptionIndex *int
+	WidgetIndex     *int // optional 0-based widget annotation index (required to disambiguate radio groups)
+	Text            *string
+	Checked         *bool
+	OptionIndex     *int
+	SelectedIndices []int
 }
 
 // FormEventResult summarizes side effects of an interactive form event.
@@ -163,28 +168,48 @@ func (e *Engine) pageHasWidgets(page uintptr) bool {
 	return false
 }
 
-// ListFormFields returns all AcroForm widget fields on a 0-based page.
-func (e *Engine) ListFormFields(ctx context.Context, doc *Document, pageIndex int) ([]FormField, error) {
-	if doc == nil || doc.handle == 0 {
-		return nil, ErrInvalidPDF
+func (e *Engine) pageHasWidgetsCached(doc *Document, page uintptr, pageIndex int) bool {
+	if doc != nil && doc.widgetPages != nil {
+		if has, ok := doc.widgetPages[pageIndex]; ok {
+			return has
+		}
 	}
-	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
-		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, pageIndex+1)
+	has := e.pageHasWidgets(page)
+	if doc != nil {
+		if doc.widgetPages == nil {
+			doc.widgetPages = make(map[int]bool)
+		}
+		doc.widgetPages[pageIndex] = has
+	}
+	return has
+}
+
+// ListFormFields returns all AcroForm widget fields on a 0-based page.
+func (e *Engine) ListFormFields(ctx context.Context, doc *Document, pageIndex int) (fields []FormField, err error) {
+	if doc == nil {
+		return nil, ErrInvalidPDF
 	}
 	if e.getAnnotCount == nil || e.getAnnot == nil || e.closeAnnot == nil || e.annotSubtype == nil || e.annotFormType == nil {
 		return nil, fmt.Errorf("%w: PDFium form inspection unavailable", ErrUnsupported)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 {
+		return nil, ErrInvalidPDF
+	}
+	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
+		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, pageIndex+1)
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	doc.startRead(ctx)
-	fields, err := e.listFormFieldsLocked(ctx, doc, pageIndex)
-	if readErr := doc.finishRead(); readErr != nil {
-		return nil, readErr
-	}
-	return fields, err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			fields, err = nil, readErr
+		}
+	}()
+	return e.listFormFieldsLocked(ctx, doc, pageIndex)
 }
 
 func (e *Engine) listFormFieldsLocked(ctx context.Context, doc *Document, pageIndex int) ([]FormField, error) {
@@ -192,7 +217,7 @@ func (e *Engine) listFormFieldsLocked(ctx context.Context, doc *Document, pageIn
 	if page == 0 {
 		return nil, fmt.Errorf("cannot load page %d", pageIndex+1)
 	}
-	if !e.pageHasWidgets(page) {
+	if !e.pageHasWidgetsCached(doc, page, pageIndex) {
 		release(ctx.Err() == nil)
 		return nil, nil
 	}
@@ -233,19 +258,21 @@ func (e *Engine) listFormFieldsLocked(ctx context.Context, doc *Document, pageIn
 
 func (e *Engine) readFormField(formHandle, annot uintptr, tr PageTransform, pageIndex, annotIdx int) FormField {
 	f := FormField{
-		Page:  pageIndex,
-		Index: annotIdx,
-		Type:  FormFieldType(e.annotFormType(formHandle, annot)),
-		Name:  e.readFormString(e.annotFormName, formHandle, annot),
-		Label: e.readFormString(e.annotFormAltName, formHandle, annot),
-		Value: e.readFormString(e.annotFormValue, formHandle, annot),
+		Page:        pageIndex,
+		Index:       annotIdx,
+		Type:        FormFieldType(e.annotFormType(formHandle, annot)),
+		Name:        e.readFormString(e.annotFormName, formHandle, annot),
+		Label:       e.readFormString(e.annotFormAltName, formHandle, annot),
+		Value:       e.readFormString(e.annotFormValue, formHandle, annot),
+		ExportValue: e.readFormString(e.annotFormExportVal, formHandle, annot),
 	}
 	var rect pdfRect
 	if e.annotGetRect != nil && e.annotGetRect(annot, &rect) != 0 {
 		f.Rect = tr.PDFToRect(rect)
 	}
 	if e.annotFormFlags != nil {
-		f.ReadOnly = e.annotFormFlags(formHandle, annot)&formFlagReadOnly != 0
+		flags := e.annotFormFlags(formHandle, annot)
+		f.ReadOnly = flags >= 0 && flags&formFlagReadOnly != 0
 	}
 	if (f.Type == FormFieldCheckBox || f.Type == FormFieldRadioButton) && e.annotIsChecked != nil {
 		f.Checked = e.annotIsChecked(formHandle, annot) != 0
@@ -281,9 +308,19 @@ func (e *Engine) readFormOptionLabel(formHandle, annot uintptr, index int) strin
 	})
 }
 
-// SetFormField programmatically updates an AcroForm widget identified by name on pageIndex.
-func (e *Engine) SetFormField(ctx context.Context, doc *Document, pageIndex int, name string, val FormFieldValue) error {
-	if doc == nil || doc.handle == 0 {
+// SetFormField programmatically updates an AcroForm widget identified by name
+// (and optional WidgetIndex) on pageIndex.
+func (e *Engine) SetFormField(ctx context.Context, doc *Document, pageIndex int, name string, val FormFieldValue) (err error) {
+	if doc == nil {
+		return ErrInvalidPDF
+	}
+	if e.getAnnotCount == nil || e.getAnnot == nil || e.closeAnnot == nil ||
+		e.annotSubtype == nil || e.annotFormType == nil {
+		return fmt.Errorf("%w: PDFium form editing unavailable", ErrUnsupported)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if doc.handle == 0 {
 		return ErrInvalidPDF
 	}
 	if !doc.CanFillForms() {
@@ -292,24 +329,19 @@ func (e *Engine) SetFormField(ctx context.Context, doc *Document, pageIndex int,
 	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
 		return fmt.Errorf("%w: %d", ErrInvalidPage, pageIndex+1)
 	}
-	if e.getAnnotCount == nil || e.getAnnot == nil || e.closeAnnot == nil ||
-		e.annotSubtype == nil || e.annotFormType == nil {
-		return fmt.Errorf("%w: PDFium form editing unavailable", ErrUnsupported)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err := e.ensureFormEnvLocked(doc); err != nil {
+	if err = e.ensureFormEnvLocked(doc); err != nil {
 		return err
 	}
 	doc.startRead(ctx)
-	err := e.setFormFieldLocked(doc, pageIndex, name, val)
-	if readErr := doc.finishRead(); readErr != nil && err == nil {
-		err = readErr
-	}
-	return err
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			err = readErr
+		}
+	}()
+	return e.setFormFieldLocked(doc, pageIndex, name, val)
 }
 
 func (e *Engine) setFormFieldLocked(doc *Document, pageIndex int, name string, val FormFieldValue) error {
@@ -323,6 +355,25 @@ func (e *Engine) setFormFieldLocked(doc *Document, pageIndex int, name string, v
 	defer e.endFormCall()
 
 	count := int(e.getAnnotCount(page))
+	if val.WidgetIndex != nil {
+		idx := *val.WidgetIndex
+		if idx < 0 || idx >= count {
+			return fmt.Errorf("%w: widget %d", ErrNotFound, idx)
+		}
+		annot := e.getAnnot(page, int32(idx))
+		if annot == 0 {
+			return fmt.Errorf("%w: widget %d", ErrNotFound, idx)
+		}
+		defer e.closeAnnot(annot)
+		if AnnotationSubtype(e.annotSubtype(annot)) != AnnotWidget {
+			return fmt.Errorf("%w: annotation %d is not a form widget", ErrNotFound, idx)
+		}
+		if name != "" && e.readFormString(e.annotFormName, doc.formHandle, annot) != name {
+			return fmt.Errorf("%w: form field %q at widget %d", ErrNotFound, name, idx)
+		}
+		return e.applyFormFieldValue(doc.formHandle, page, annot, val)
+	}
+
 	for i := range count {
 		annot := e.getAnnot(page, int32(i))
 		if annot == 0 {
@@ -344,8 +395,11 @@ func (e *Engine) setFormFieldLocked(doc *Document, pageIndex int, name string, v
 }
 
 func (e *Engine) applyFormFieldValue(formHandle, page, annot uintptr, val FormFieldValue) error {
-	if e.annotFormFlags != nil && e.annotFormFlags(formHandle, annot)&formFlagReadOnly != 0 {
-		return ErrPermission
+	if e.annotFormFlags != nil {
+		flags := e.annotFormFlags(formHandle, annot)
+		if flags >= 0 && flags&formFlagReadOnly != 0 {
+			return ErrPermission
+		}
 	}
 	ft := FormFieldType(e.annotFormType(formHandle, annot))
 	if e.formSetFocusedAnnot == nil {
@@ -364,15 +418,7 @@ func (e *Engine) applyFormFieldValue(formHandle, page, annot uintptr, val FormFi
 		if val.Text == nil {
 			return fmt.Errorf("text field requires a Text value")
 		}
-		if e.formReplaceSel == nil {
-			return fmt.Errorf("%w: FORM_ReplaceSelection unavailable", ErrUnsupported)
-		}
-		if e.formSelectAll != nil {
-			e.formSelectAll(formHandle, page)
-		}
-		u16 := encodeUTF16(*val.Text)
-		e.formReplaceSel(formHandle, page, &u16[0])
-		return nil
+		return e.replaceFormFieldText(formHandle, page, *val.Text)
 	case FormFieldCheckBox, FormFieldRadioButton:
 		if val.Checked == nil {
 			return fmt.Errorf("checkbox/radio field requires a Checked value")
@@ -381,20 +427,43 @@ func (e *Engine) applyFormFieldValue(formHandle, page, annot uintptr, val FormFi
 		if cur == *val.Checked {
 			return nil
 		}
-		// Toggle by clicking the center of the widget in PDF user space.
-		var r pdfRect
-		if e.annotGetRect != nil && e.annotGetRect(annot, &r) != 0 && e.formLButtonDown != nil && e.formLButtonUp != nil {
-			cx, cy := float64(r.left+r.right)/2, float64(r.bottom+r.top)/2
-			e.formLButtonDown(formHandle, page, 0, cx, cy)
-			e.formLButtonUp(formHandle, page, 0, cx, cy)
+		if ft == FormFieldRadioButton && !*val.Checked {
+			return fmt.Errorf("%w: radio buttons cannot be unchecked directly; select another option in the group", ErrUnsupported)
 		}
+		if e.annotGetRect == nil || e.formLButtonDown == nil || e.formLButtonUp == nil {
+			return fmt.Errorf("%w: PDFium form click unavailable", ErrUnsupported)
+		}
+		var r pdfRect
+		if e.annotGetRect(annot, &r) == 0 {
+			return fmt.Errorf("cannot read form widget bounds")
+		}
+		cx, cy := float64(r.left+r.right)/2, float64(r.bottom+r.top)/2
+		e.formLButtonDown(formHandle, page, 0, cx, cy)
+		e.formLButtonUp(formHandle, page, 0, cx, cy)
 		return nil
 	case FormFieldComboBox, FormFieldListBox:
-		if val.OptionIndex == nil {
-			return fmt.Errorf("choice field requires an OptionIndex value")
+		if ft == FormFieldComboBox && val.Text != nil {
+			return e.replaceFormFieldText(formHandle, page, *val.Text)
 		}
 		if e.formSetIndexSelected == nil {
 			return fmt.Errorf("%w: FORM_SetIndexSelected unavailable", ErrUnsupported)
+		}
+		if len(val.SelectedIndices) > 0 {
+			count := 0
+			if e.annotOptionCount != nil {
+				count = int(e.annotOptionCount(formHandle, annot))
+			}
+			for i := range count {
+				want := int32(0)
+				if slices.Contains(val.SelectedIndices, i) {
+					want = 1
+				}
+				e.formSetIndexSelected(formHandle, page, int32(i), want)
+			}
+			return nil
+		}
+		if val.OptionIndex == nil {
+			return fmt.Errorf("choice field requires OptionIndex, SelectedIndices, or Text")
 		}
 		if e.formSetIndexSelected(formHandle, page, int32(*val.OptionIndex), 1) == 0 {
 			return fmt.Errorf("invalid option index %d", *val.OptionIndex)
@@ -405,21 +474,39 @@ func (e *Engine) applyFormFieldValue(formHandle, page, annot uintptr, val FormFi
 	}
 }
 
+func (e *Engine) replaceFormFieldText(formHandle, page uintptr, text string) error {
+	if e.formReplaceSel == nil {
+		return fmt.Errorf("%w: FORM_ReplaceSelection unavailable", ErrUnsupported)
+	}
+	if e.formSelectAll != nil {
+		e.formSelectAll(formHandle, page)
+	}
+	u16 := encodeUTF16(text)
+	e.formReplaceSel(formHandle, page, &u16[0])
+	return nil
+}
+
 // FormPointerEvent dispatches mouse press/move/release in displayed page coordinates
 // to PDFium's AcroForm engine.
 func (e *Engine) FormPointerEvent(ctx context.Context, doc *Document, pageIndex int, kind int, pt PagePoint, mods int32) (res FormEventResult, err error) {
-	if doc == nil || doc.handle == 0 || !doc.CanFillForms() {
-		return FormEventResult{}, nil
+	if doc == nil {
+		return FormEventResult{}, ErrInvalidPDF
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if doc.handle == 0 {
+		return FormEventResult{}, ErrInvalidPDF
+	}
+	if !doc.CanFillForms() {
+		return FormEventResult{}, ErrPermission
 	}
 	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
 		return FormEventResult{}, fmt.Errorf("%w: %d", ErrInvalidPage, pageIndex+1)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return FormEventResult{}, err
 	}
-	if err := e.ensureFormEnvLocked(doc); err != nil {
+	if err = e.ensureFormEnvLocked(doc); err != nil {
 		return FormEventResult{}, err
 	}
 	doc.startRead(ctx)
@@ -464,15 +551,21 @@ func (e *Engine) FormPointerEvent(ctx context.Context, doc *Document, pageIndex 
 
 // FormKeyEvent dispatches a virtual key code or character rune to the focused form field.
 func (e *Engine) FormKeyEvent(ctx context.Context, doc *Document, pageIndex int, vkey int32, charRune rune, mods int32) (res FormEventResult, err error) {
-	if doc == nil || doc.handle == 0 || doc.formHandle == 0 {
-		return FormEventResult{}, nil
-	}
-	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
+	if doc == nil {
 		return FormEventResult{}, nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 || doc.formHandle == 0 {
+		return FormEventResult{}, nil
+	}
+	if !doc.CanFillForms() {
+		return FormEventResult{}, ErrPermission
+	}
+	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
+		return FormEventResult{}, nil
+	}
+	if err = ctx.Err(); err != nil {
 		return FormEventResult{}, err
 	}
 	doc.startRead(ctx)
@@ -495,7 +588,15 @@ func (e *Engine) FormKeyEvent(ctx context.Context, doc *Document, pageIndex int,
 		ok = e.formKeyDown(doc.formHandle, page, vkey, mods)
 	}
 	if charRune != 0 && e.formChar != nil {
-		if e.formChar(doc.formHandle, page, int32(charRune), mods) != 0 {
+		if charRune > 0xFFFF {
+			r1, r2 := utf16.EncodeRune(charRune)
+			if e.formChar(doc.formHandle, page, int32(r1), mods) != 0 {
+				ok = 1
+			}
+			if e.formChar(doc.formHandle, page, int32(r2), mods) != 0 {
+				ok = 1
+			}
+		} else if e.formChar(doc.formHandle, page, int32(charRune), mods) != 0 {
 			ok = 1
 		}
 	}
@@ -508,15 +609,21 @@ func (e *Engine) FormKeyEvent(ctx context.Context, doc *Document, pageIndex int,
 
 // FormReplaceText replaces the active selection in the focused form text field (used for IME & paste).
 func (e *Engine) FormReplaceText(ctx context.Context, doc *Document, pageIndex int, text string) (res FormEventResult, err error) {
-	if doc == nil || doc.handle == 0 || doc.formHandle == 0 || e.formReplaceSel == nil {
-		return FormEventResult{}, nil
-	}
-	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
+	if doc == nil || e.formReplaceSel == nil {
 		return FormEventResult{}, nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 || doc.formHandle == 0 || !doc.formTextFocused {
+		return FormEventResult{}, nil
+	}
+	if !doc.CanFillForms() {
+		return FormEventResult{}, ErrPermission
+	}
+	if pageIndex < 0 || pageIndex >= len(doc.Pages) {
+		return FormEventResult{}, nil
+	}
+	if err = ctx.Err(); err != nil {
 		return FormEventResult{}, err
 	}
 	doc.startRead(ctx)
@@ -536,6 +643,8 @@ func (e *Engine) FormReplaceText(ctx context.Context, doc *Document, pageIndex i
 
 	u16 := encodeUTF16(text)
 	e.formReplaceSel(doc.formHandle, page, &u16[0])
+	// PDFium's FORM_ReplaceSelection does not always fire FFI_OnChange immediately,
+	// so report Changed whenever non-empty text was inserted into a focused text field.
 	return FormEventResult{
 		Handled:     true,
 		Changed:     activeFormChanged || text != "",
@@ -543,14 +652,80 @@ func (e *Engine) FormReplaceText(ctx context.Context, doc *Document, pageIndex i
 	}, nil
 }
 
+// FormSelectAll selects all text in the currently focused form field.
+func (e *Engine) FormSelectAll(ctx context.Context, doc *Document, pageIndex int) (res FormEventResult, err error) {
+	if doc == nil || e.formSelectAll == nil {
+		return FormEventResult{}, nil
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if doc.handle == 0 || doc.formHandle == 0 || !doc.formTextFocused || pageIndex < 0 || pageIndex >= len(doc.Pages) {
+		return FormEventResult{}, nil
+	}
+	if err = ctx.Err(); err != nil {
+		return FormEventResult{}, err
+	}
+	doc.startRead(ctx)
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			res, err = FormEventResult{}, readErr
+		}
+	}()
+	page, release := e.acquirePage(doc, pageIndex)
+	if page == 0 {
+		return FormEventResult{}, nil
+	}
+	defer func() { release(true) }()
+
+	e.beginFormCall(doc, page, pageIndex)
+	defer e.endFormCall()
+	ok := e.formSelectAll(doc.formHandle, page)
+	return FormEventResult{Handled: ok != 0, TextFocused: doc.formTextFocused}, nil
+}
+
+// FormSelectedText returns the currently selected text inside the focused form field.
+func (e *Engine) FormSelectedText(ctx context.Context, doc *Document, pageIndex int) (text string, err error) {
+	if doc == nil || e.formGetSelectedText == nil {
+		return "", nil
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if doc.handle == 0 || doc.formHandle == 0 || !doc.formTextFocused || pageIndex < 0 || pageIndex >= len(doc.Pages) {
+		return "", nil
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
+	doc.startRead(ctx)
+	defer func() {
+		if readErr := doc.finishRead(); readErr != nil && err == nil {
+			text, err = "", readErr
+		}
+	}()
+	page, release := e.acquirePage(doc, pageIndex)
+	if page == 0 {
+		return "", nil
+	}
+	defer func() { release(true) }()
+
+	e.beginFormCall(doc, page, pageIndex)
+	defer e.endFormCall()
+	return readUTF16String(func(buf *uint16, n cLong) cLong {
+		return e.formGetSelectedText(doc.formHandle, page, buf, n)
+	}), nil
+}
+
 // FormKillFocus commits and blurs any focused form field.
 func (e *Engine) FormKillFocus(ctx context.Context, doc *Document) (err error) {
-	if doc == nil || doc.handle == 0 || doc.formHandle == 0 || e.formKillFocus == nil {
+	if doc == nil || e.formKillFocus == nil {
 		return nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if doc.handle == 0 || doc.formHandle == 0 {
+		return nil
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	doc.startRead(ctx)
@@ -559,6 +734,8 @@ func (e *Engine) FormKillFocus(ctx context.Context, doc *Document) (err error) {
 			err = readErr
 		}
 	}()
+	e.beginFormCall(doc, doc.cachedPage, doc.cachedPageIndex)
+	defer e.endFormCall()
 	e.formKillFocus(doc.formHandle)
 	doc.formTextFocused = false
 	doc.formCursor = 0
@@ -570,7 +747,6 @@ func (e *Engine) beginFormCall(doc *Document, page uintptr, pageIndex int) {
 	activeFormPage = page
 	activeFormPageIdx = pageIndex
 	activeFormChanged = false
-	doc.formCursor = 0
 }
 
 func (e *Engine) endFormCall() {
