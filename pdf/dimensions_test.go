@@ -17,7 +17,7 @@ func TestDistantPageSizeAndRefreshAnchor(t *testing.T) {
 	if !v.GoToPage(6_000) || v.pendingNavigation == nil {
 		t.Fatal("expected navigation to wait for page size")
 	}
-	v.finishSize(geometryKey{id, 5_999}, pageSize{}, io.ErrUnexpectedEOF)
+	v.finishSize(geometryKey{document: id, page: 5_999}, pageSize{}, io.ErrUnexpectedEOF)
 	if state := v.State(); state.Page != 1 || !errors.Is(state.Err, io.ErrUnexpectedEOF) {
 		t.Fatalf("failed jump was not reported: %+v", state)
 	}

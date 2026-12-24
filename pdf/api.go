@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 // Fit controls the base scale before applying the user's zoom multiplier.
@@ -59,12 +60,14 @@ type State struct {
 	Fit                 Fit
 	Rotation            int
 	Find                FindState
+	Edit                EditState
+	HasSelection        bool
 	Loading             bool
 	Render              RenderState
 	Err                 error
 }
 
-// Options customizes zoom, platform integration and the built-in menu labels.
+// Options customizes zoom, editing, platform integration and the built-in menu labels.
 type Options struct {
 	// MinZoom and MaxZoom bound the multiplier of the current fit scale.
 	// Zero selects 0.5 for MinZoom or 4 for MaxZoom. The range must include 1
@@ -72,9 +75,36 @@ type Options struct {
 	MinZoom, MaxZoom float32
 	// LibraryPath optionally overrides the PDFium library with an absolute path.
 	LibraryPath string
+	// Editable enables in-memory document editing through [Viewer.Editor].
+	// When false, read-only viewing skips edit state, annotation indexing, and
+	// form-fill initialization.
+	Editable bool
+	// FontResolver optionally returns standalone TrueType (.ttf) font bytes for
+	// inserted text and FreeText annotations (for example, CJK system or bundled fonts).
+	// It runs on the viewer's background worker goroutine, so implementations must be
+	// concurrency-safe. TrueType collections (.ttc) and CFF OpenType (.otf) files are
+	// not supported by PDFium. Returning a non-nil error fails the text operation.
+	// When nil, PDFium standard fonts are used.
+	FontResolver func(family, sample string) ([]byte, error)
 	// OnLink receives validated http, https and mailto URLs on the UI thread.
 	OnLink func(string)
-	// OpenExternal adds a menu item that lets the host open the current file.
+	// OnEditAnnotation is called on the UI thread when the user requests to create
+	// or edit a text or note annotation interactively (via ToolTextBox, ToolNote,
+	// double-clicking a text/note annotation, or pressing Enter while selected).
+	// The host owns all text-entry UI (font, size, color, styling, commit/cancel).
+	OnEditAnnotation func(EditRequest)
+	// Overlay optionally builds host-owned UI mounted over the scrollable page
+	// canvas (for example, an in-place text editor or anchored note popover).
+	// Empty areas pass pointer events through to the PDF pages underneath; use
+	// [Viewer.PageRectToOverlay] with absolute positioning to align elements to
+	// page coordinates.
+	Overlay func()
+	// ContextMenu optionally replaces the viewer's built-in right-click menu.
+	// When nil, the viewer displays its default read-only menu. Pass a no-op
+	// function to suppress the right-click menu.
+	ContextMenu func(m *ui.Menu)
+	// OpenExternal adds a menu item that lets the host open the current file
+	// in the default context menu (ignored when ContextMenu is set).
 	OpenExternal func()
 	// CanOpenExternal optionally decides whether the current document offers OpenExternal.
 	CanOpenExternal func() bool
@@ -88,7 +118,10 @@ type Labels struct {
 
 // ChineseLabels returns Simplified Chinese viewer labels. Page is a format string.
 func ChineseLabels() Labels {
-	return Labels{Document: "PDF 页面", Page: "第 %d 页", Copy: "复制", ZoomIn: "放大", ZoomOut: "缩小", FitWidth: "适应宽度", FitPage: "适应页面", OpenExternal: "在默认应用中打开"}
+	return Labels{
+		Document: "PDF 页面", Page: "第 %d 页", Copy: "复制", ZoomIn: "放大", ZoomOut: "缩小",
+		FitWidth: "适应宽度", FitPage: "适应页面", OpenExternal: "在默认应用中打开",
+	}
 }
 
 // NewViewer binds a viewer to a window, including display changes and closure.
@@ -100,6 +133,9 @@ func NewViewer(win *mygo.Window, options Options) (*Viewer, error) {
 	}
 	v := newViewer(win.Update, func() (*engine, error) { return resourceEngine(options.LibraryPath) })
 	v.options = options
+	if options.Editable {
+		v.editor = newEditor(v)
+	}
 	v.invalidate = win.Invalidate
 	v.unbind = win.OnClosed(v.Close)
 	// Start with the primary display scale for pre-mount loads; once mounted,
@@ -191,9 +227,13 @@ func (v *Viewer) stopLoad() {
 
 // State returns the current document, viewport, load and render status.
 func (v *Viewer) State() State {
+	var edit EditState
+	if v.editor != nil {
+		edit = v.editor.state()
+	}
 	s := State{RequestGeneration: v.loadID, DisplayedGeneration: v.document, PageCount: len(v.pages), Zoom: v.zoom, Fit: v.fit,
 		MinZoom: v.minZoom(), MaxZoom: v.maxZoom(),
-		Rotation: v.rotation, Find: v.findState, Loading: v.cancelLoad != nil, Err: v.loadErr}
+		Rotation: v.rotation, Find: v.findState, Edit: edit, HasSelection: v.hasSelection, Loading: v.cancelLoad != nil, Err: v.loadErr}
 	if len(v.pages) == 0 {
 		return s
 	}
@@ -280,6 +320,46 @@ func (v *Viewer) notify() {
 			v.subscribers[id](s)
 		}
 	})
+}
+
+// CopySelection copies the current text selection to the system clipboard.
+// It does nothing when no text is selected or the viewer is not mounted.
+func (v *Viewer) CopySelection() {
+	if v == nil || v.closed || !v.hasSelection || v.ctx == nil {
+		return
+	}
+	v.copySelection(v.ctx)
+}
+
+// PageRectToOverlay maps a 1-based page's [PageRect] into the coordinate space
+// of [Options.Overlay] (scroll-content DIPs) and returns the current DIP-per-point
+// scale factor. Calling it inside a reactive MyGo attribute subscribes to layout
+// changes (zoom, rotation, window resize, and page edits).
+func (v *Viewer) PageRectToOverlay(page int, r PageRect) (rect ui.Rect, scale float32, ok bool) {
+	if v == nil || v.closed {
+		return ui.Rect{}, 0, false
+	}
+	v.ensureViewState()
+	_ = v.layoutRev.Get()
+	idx := page - 1
+	if v.document == 0 || idx < 0 || idx >= len(v.pages) {
+		return ui.Rect{}, 0, false
+	}
+	pb := v.layout.page(idx)
+	if pb.W <= 0 || pb.H <= 0 {
+		return ui.Rect{}, 0, false
+	}
+	vr := v.pageToViewRect(idx, r, pb)
+	sz := v.layout.Geometry.Size(idx)
+	sc := float32(1)
+	if sz.Width > 0 && sz.Height > 0 {
+		if v.rotation&1 == 0 {
+			sc = pb.W / sz.Width
+		} else {
+			sc = pb.W / sz.Height
+		}
+	}
+	return vr, sc, true
 }
 
 // GoToPage selects a one-based page and scrolls toward its top as far as the layout permits.

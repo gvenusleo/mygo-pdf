@@ -2,18 +2,18 @@
 
 [English](../en/design.md)
 
-查看器负责文档显示和导航。宿主提供 PDF 字节或内容稳定的随机访问源，并负责文件监控、路径授权、文档生成、持久化、导出和外部打开。宿主 API 见[接入指南](usage.md)，后续工作见[路线图](plan.md)。
+查看器负责文档显示、导航和可选的内存态编辑。宿主提供 PDF 字节或内容稳定的随机访问源，并负责文件监控、路径授权、文档生成、持久化、导出策略和外部打开。宿主 API 见[接入指南](usage.md)，后续工作见[路线图](plan.md)。
 
 ## 包结构
 
 | 位置 | 职责 |
 | --- | --- |
-| [`pdf`](../../pdf) | 公开 API、窗口线程状态、MyGo 视图与输入、位图缓存和 worker 调度 |
+| [`pdf`](../../pdf) | 公开查看器与编辑器 API、窗口线程状态、MyGo 视图与输入、位图缓存和 worker 调度 |
 | [`internal/layout`](../../internal/layout) | 页面尺寸索引、视口几何和阅读位置 |
-| [`internal/pdfium`](../../internal/pdfium) | 加载 PDFium、平台 ABI、原生句柄、光栅化和元数据提取 |
+| [`internal/pdfium`](../../internal/pdfium) | 加载 PDFium、平台 ABI、原生句柄、光栅化、元数据提取、编辑、表单和保存 |
 | [`internal/render`](../../internal/render) | 共享页面尺寸、光栅键、整页分辨率上限和缓存预算 |
 | [`cmd/pdfium-resources`](../../cmd/pdfium-resources) | 校验并准备原生动态库和许可声明 |
-| [`examples/viewer`](../../examples/viewer) | 演示宿主如何打开文件、组装工具栏和嵌入预览 |
+| [`examples/viewer`](../../examples/viewer) | 演示宿主如何打开文件、组装工具栏与编辑控件、原子保存和嵌入预览 |
 
 公开包使用上述三个内部包。`internal/layout` 和 `internal/pdfium` 共享 `internal/render` 中的类型，均独立于 MyGo。
 
@@ -48,6 +48,20 @@
 目录条目只用于生成它的查看器和显示代次。搜索一次跳到一处匹配，到达文档末端后从另一端继续。新加载会取消目录和搜索任务。跳转到尚未测量的页面时会等待尺寸。尺寸读取失败时，页码和书签跳转通过 `State.Err` 报错。搜索跳转通过 `State.Find.Err` 报错，同时清除当前匹配。
 
 可见页面会提供页码、权限允许时每页最多 8 KiB 的无障碍文本，以及可聚焦的链接。键盘和辅助技术触发链接时，使用与鼠标相同的处理流程。文本提取遵循 PDFium 的顺序和权限标记。搜索高亮遵守文档的普通复制权限。
+
+## 编辑与保存
+
+编辑能力通过 `Options.Editable` 显式开启。关闭时，查看器不初始化编辑状态、批注索引和表单环境，保持只读渲染性能与缓存预算不变。开启后，`Viewer.Editor` 返回绑定到同一窗口 UI 线程和当前文档代次的编辑器句柄。任意查看器也可通过 `Viewer.ReadMetadata` 异步读取标准 `/Info` 元数据字典（PDFium C API 仅提供元数据读取能力）。
+
+编辑接口统一使用从 1 开始的页码和显示页点坐标（`PagePoint` 与 `PageRect`，原点在页面固有方向左上角，Y 轴向下，不含临时视图旋转）。`internal/pdfium` 负责在显示页点坐标与 PDF 用户空间坐标之间做双向转换，兼容页面固有旋转、继承的 `/MediaBox` 与裁剪框偏移。
+
+交互编辑在按页精准刷新的 UI 线程叠加层中实时绘制临时笔迹、选框、缩放手柄、图像预览和裁剪框，不阻塞于 PDFium。文本/便签输入框、字号与字体选择、悬停卡片、工具栏和自定义右键菜单（`Options.ContextMenu`）等产品呈现全部交由宿主实现，组件仅提供 `Options.OnEditAnnotation`、`Options.Overlay`、`Viewer.PageRectToOverlay` 与 `Editor.SetHiddenAnnotation` 等基础原语。后台批注索引在可替换的低优先级 worker 槽位中执行，确保滚动和瓦片渲染始终优先。提交编辑时，worker 在进程级 PDFium 串行锁内修改文档，并返回受影响页索引或页码映射。光栅键包含按页递增的修订号（`render.Key.Revision`），单页编辑仅失效该页的位图、瓦片与元数据，并在新帧就绪前保留旧位图以避免闪烁。页面增删或重排时，按页码映射迁移未改动页的缓存、清理过期搜索与跳转状态、重置表单环境并重建布局，同时保留阅读锚点。
+
+批注使用写入 PDF `/NM` 字段的加密随机标识追踪，支持文本标记（高亮、下划线、删除线）、便签、手绘笔迹、直线、矩形、圆形、箭头、自由文本框以及可移动/缩放的图像图章。由于 PDFium 仅支持在 `Ink` 与 `Stamp` 批注上挂载页面对象外观，新建的矢量图形、文本框和图像图章统一以带自定义外观流的 `Stamp` 存储，从而支持独立的描边与填充透明度；对外部第三方 PDF 中已有的 `Line` 与 `Stamp` 批注，移动或缩放时会保留其既有外观流。页面操作支持持久化旋转、裁剪（收窄 `/CropBox` 前会自动物化继承的 `/MediaBox`）、插入空白页、删除、重排、从其他 PDF 导入页面、导出子集页面及页面扁平化。内容插入支持文本（在 worker 线程通过 `Options.FontResolver` 加载并按文档缓存独立的 `.ttf` 字体）与图像/手写签名（支持原始 JPEG 直通与不透明图像 BGRx 编码）。交互式 AcroForm 表单在可编辑文档上按需初始化 PDFium 表单环境，按页缓存控件存在性以避免每次瓦片渲染重复扫描，转发指针、键盘、剪贴板（`Cmd/Ctrl+A/C/X/V`）与输入法事件，并仅在含表单控件的页面叠加 `FPDF_FFLDraw`。
+
+撤销与重做在批注、页面操作、内容插入和表单填写之间共享同一条有界历史栈。可直接求逆的操作记录逆向参数；破坏性操作（删页、删除既有批注、扁平化或插入/导入页面对象）通过 `FPDF_ImportPagesByIndex` 仅将受影响页备份到私有内存暂存文档。释放文档时严格按顺序关闭批注、页面句柄、缓存字体句柄、表单环境、主文档与暂存文档，然后才解除字节固定或通知读取器可释放。
+
+`Editor.Save` 与 `Editor.ExportPages` 通过 `FPDF_SaveAsCopy` 或 `FPDF_SaveWithVersion` 将结果写入调用方提供的 `io.Writer`，不原地修改输入源。只要 `Save`、`ExportPages`、`ReadAnnotations`、`ReadFormFields` 或 `ReadMetadata` 返回非零请求 ID，其回调保证会在 UI 线程执行（若被取消、文档切换或查看器关闭，则携带错误返回）。将保存请求 ID 传回 `Editor.MarkSaved(saveID)`，即可保证保存期间并发发生的新编辑仍保持 `Dirty` 为真。对于由读取器打开的本地文件，宿主需先流式写入临时文件，再在释放或切换读取器句柄后替换原文件。编辑遵守文档权限标记（包括 ISO 32000-1 bit 11 的页面组装权限 `CanAssemble`），并通过 `State` 与 `OnChange` 汇报 `Dirty`、`CanUndo`、`CanRedo`、各项权限标记、`Dragging`、`Tool`、`Selected`、`HasPendingCrop` 和 `HasPendingImage`。
 
 ## 原生资源
 

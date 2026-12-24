@@ -140,9 +140,47 @@ func (v *Viewer) scheduleZoomSettle() {
 }
 
 func (v *Viewer) onKey(ev ui.KeyEvent) bool {
-	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&^(ui.Cmd|ui.Ctrl) == 0 && ev.Key == ui.KeyC {
-		v.copySelection(ui.Current())
+	if v.overlayEl.Valid() && v.overlayEl.FocusWithin() {
+		// Never hijack keys while focus belongs to a host element inside Options.Overlay.
+		return false
+	}
+	if v.editor != nil && v.editor.onKey(ev) {
 		return true
+	}
+	formTextActive := v.editor != nil && v.editor.formTextFocused
+	if ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&^(ui.Cmd|ui.Ctrl) == 0 {
+		if formTextActive {
+			switch ev.Key {
+			case ui.KeyA:
+				return v.editor.dispatchFormSelectAll()
+			case ui.KeyC:
+				return v.editor.dispatchFormCopy(ui.Current(), false)
+			case ui.KeyX:
+				return v.editor.dispatchFormCopy(ui.Current(), true)
+			case ui.KeyV:
+				return v.editor.dispatchFormPaste(ui.Current())
+			}
+		}
+		switch ev.Key {
+		case ui.KeyC:
+			if v.hasSelection {
+				v.copySelection(ui.Current())
+				return true
+			}
+			if v.editor != nil && v.editor.copySelected(ui.Current()) {
+				return true
+			}
+			return false
+		case ui.KeyV:
+			if v.editor != nil && v.editor.pasteCopied() {
+				return true
+			}
+			return false
+		}
+	}
+	if formTextActive && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
+		// Never swallow typing keys or trigger zoom while editing an AcroForm text field.
+		return false
 	}
 	if ev.Mods&^(ui.Cmd|ui.Ctrl|ui.Shift) != 0 {
 		return false
@@ -163,6 +201,9 @@ func (v *Viewer) onKey(ev ui.KeyEvent) bool {
 
 func (v *Viewer) copySelection(c *ui.Context) {
 	if v.hasSelection && c != nil {
+		if v.editor != nil {
+			v.editor.copiedAnnot = nil
+		}
 		v.worker.submitCopy(copyJob{ctx: v.docContext, document: v.document, selected: v.selection, apply: c.WriteClipboard})
 	}
 }
@@ -171,11 +212,18 @@ func (v *Viewer) onPagePointer(doc uint64, page int, ev ui.PointerEvent) {
 	if doc != v.document {
 		return
 	}
-	data := v.metadata[page].data
-	if data == nil || v.cache[page].frame == nil {
+	if v.editor != nil && v.editor.onPagePointer(page, ev) {
 		return
 	}
 	bounds := v.layout.page(page)
+	data := v.metadata[page].data
+	if data == nil || v.cache[page].frame == nil {
+		// Allow selecting text markups by click even before page geometry reloads.
+		if ev.Kind == ui.PointerRelease && ev.Button == 0 && v.editor != nil && v.editor.tool == ToolSelect {
+			v.editor.onSelectClick(page, ev, bounds)
+		}
+		return
+	}
 	switch ev.Kind {
 	case ui.PointerPress:
 		if ev.Button != 0 {
@@ -184,6 +232,9 @@ func (v *Viewer) onPagePointer(doc uint64, page int, ev ui.PointerEvent) {
 		v.hasSelection = false
 		point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
 		index := characterAt(data, point.X, point.Y, false)
+		if index < 0 && v.editor != nil && isMarkupTool(v.editor.tool) {
+			index = characterNear(data, point.X, point.Y, 0.025)
+		}
 		v.pointer = pointerDrag{down: true, x: ev.X, y: ev.Y, start: textPoint{Page: page, Index: index}, link: linkAt(data, point.X, point.Y)}
 		v.redraw()
 	case ui.PointerMove:
@@ -197,7 +248,9 @@ func (v *Viewer) onPagePointer(doc uint64, page int, ev ui.PointerEvent) {
 		}
 		v.extendSelection(ev.X, ev.Y, bounds)
 		point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
-		if link := v.pointer.link; !v.pointer.moved && link >= 0 && link == linkAt(data, point.X, point.Y) {
+		if !v.pointer.moved && !v.hasSelection && v.editor != nil && v.editor.tool == ToolSelect && v.editor.onSelectClick(page, ev, bounds) {
+			// Markup click selected the annotation instead of following an underlying link.
+		} else if link := v.pointer.link; !v.pointer.moved && link >= 0 && link == linkAt(data, point.X, point.Y) {
 			v.openLink(data.Links[link])
 		}
 		v.pointer = pointerDrag{}
@@ -213,6 +266,12 @@ func (v *Viewer) onPagePointer(doc uint64, page int, ev ui.PointerEvent) {
 func (v *Viewer) updatePageCursor(doc uint64, page int, cursor *ui.Signal[s.CursorShape], x, y float32) {
 	if doc != v.document || cursor == nil {
 		return
+	}
+	if v.editor != nil {
+		if shape, ok := v.editor.pageCursor(page, x, y); ok {
+			cursor.Set(shape)
+			return
+		}
 	}
 	data := v.metadata[page].data
 	if data == nil || v.cache[page].frame == nil {
@@ -341,6 +400,25 @@ func (v *Viewer) goToDestination(index int, dest pdfium.Destination) {
 
 func linkAt(data *geometry, x, y float32) int {
 	return slices.IndexFunc(data.Links, func(link pageLink) bool { return link.Bounds.Contains(x, y) })
+}
+
+func isMarkupTool(t Tool) bool {
+	return t == ToolHighlight || t == ToolUnderline || t == ToolStrikeout
+}
+
+func characterNear(data *geometry, x, y, maxDist float32) int {
+	index, limit := -1, maxDist*maxDist
+	for i, box := range data.Chars {
+		if box.W == 0 || box.H == 0 {
+			continue
+		}
+		dx := max(box.X-x, x-box.X-box.W, 0)
+		dy := max(box.Y-y, y-box.Y-box.H, 0)
+		if d := dx*dx + dy*dy; d <= limit {
+			index, limit = i, d
+		}
+	}
+	return index
 }
 
 func characterAt(data *geometry, x, y float32, nearest bool) int {

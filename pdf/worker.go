@@ -77,6 +77,13 @@ type copyJob struct {
 	apply    func(string)
 }
 
+type editJob struct {
+	ctx      context.Context
+	document uint64
+	run      func(e *engine, doc *document)
+	onCancel func()
+}
+
 type worker struct {
 	mu             sync.Mutex
 	wake           chan struct{}
@@ -84,13 +91,17 @@ type worker struct {
 	done           chan struct{}
 	load           *loadJob
 	copy           *copyJob
+	edits          []*editJob
+	meta           []*metaJob
 	clear          bool
 	pages          []rasterKey
 	missingBitmaps int
 	metadata       []geometryKey
+	annotIndex     []geometryKey
 	prefetch       rasterKey
 	inFlight       rasterKey
 	inMetadata     geometryKey
+	inAnnotIndex   geometryKey
 	background     bool
 	cancelPage     context.CancelFunc
 	getEngine      func() (*engine, error)
@@ -116,6 +127,32 @@ func (w *worker) submitLoad(job *loadJob) {
 	w.signal()
 }
 
+func (w *worker) submitEdit(job *editJob) {
+	w.mu.Lock()
+	w.edits = append(w.edits, job)
+	w.mu.Unlock()
+	w.signal()
+}
+
+func (w *worker) submitMeta(job *metaJob) {
+	w.mu.Lock()
+	w.meta = append(w.meta, job)
+	w.mu.Unlock()
+	w.signal()
+}
+
+func (w *worker) submitAnnotIndex(keys []geometryKey) {
+	w.mu.Lock()
+	w.annotIndex = slices.Clone(keys)
+	if w.cancelPage != nil && w.inAnnotIndex.document != 0 && !slices.Contains(keys, w.inAnnotIndex) {
+		w.cancelPage()
+	}
+	w.mu.Unlock()
+	if len(keys) > 0 {
+		w.signal()
+	}
+}
+
 func (w *worker) cancelQueuedLoad(id uint64) {
 	w.mu.Lock()
 	if w.load != nil && w.load.id == id {
@@ -133,6 +170,10 @@ func (w *worker) submitPages(pages []rasterKey, prefetch rasterKey, missing int,
 	if w.cancelPage != nil {
 		if w.inMetadata.document != 0 {
 			if missing > 0 || !slices.Contains(metadata, w.inMetadata) {
+				w.cancelPage()
+			}
+		} else if w.inAnnotIndex.document != 0 {
+			if missing > 0 {
 				w.cancelPage()
 			}
 		} else if !slices.Contains(pages, w.inFlight) ||
@@ -155,7 +196,9 @@ func (w *worker) reset() {
 	w.mu.Lock()
 	w.clear = true
 	previous := w.load
-	w.load, w.copy, w.pages, w.metadata = nil, nil, nil, nil
+	droppedEdits := w.edits
+	droppedMeta := w.meta
+	w.load, w.copy, w.edits, w.meta, w.pages, w.metadata, w.annotIndex = nil, nil, nil, nil, nil, nil, nil
 	w.dimensions = nil
 	w.outline, w.find = nil, nil
 	w.missingBitmaps = 0
@@ -164,19 +207,75 @@ func (w *worker) reset() {
 	}
 	w.mu.Unlock()
 	previous.releaseSource()
+	cancelEditJobs(droppedEdits)
+	cancelMetaJobs(droppedMeta)
 	w.signal()
+}
+
+func cancelEditJobs(jobs []*editJob) {
+	for _, j := range jobs {
+		if j != nil && j.onCancel != nil {
+			j.onCancel()
+		}
+	}
+}
+
+func cancelMetaJobs(jobs []*metaJob) {
+	for _, j := range jobs {
+		if j != nil && j.finish != nil {
+			j.finish(DocumentMetadata{}, ErrNotEditable)
+		}
+	}
+}
+
+func (w *worker) cancelStaleEdits(oldDocID uint64) {
+	if oldDocID == 0 {
+		return
+	}
+	w.mu.Lock()
+	var dropped []*editJob
+	kept := w.edits[:0]
+	for _, j := range w.edits {
+		if j != nil && j.document == oldDocID {
+			dropped = append(dropped, j)
+		} else {
+			kept = append(kept, j)
+		}
+	}
+	w.edits = kept
+	var droppedMeta []*metaJob
+	keptMeta := w.meta[:0]
+	for _, m := range w.meta {
+		if m != nil && m.document == oldDocID {
+			droppedMeta = append(droppedMeta, m)
+		} else {
+			keptMeta = append(keptMeta, m)
+		}
+	}
+	w.meta = keptMeta
+	w.annotIndex = nil
+	w.mu.Unlock()
+	cancelEditJobs(dropped)
+	cancelMetaJobs(droppedMeta)
 }
 
 func (w *worker) shouldReadMetadata() bool {
 	return w.missingBitmaps == 0 && len(w.metadata) > 0
 }
 
+func (w *worker) shouldReadAnnotIndex() bool {
+	return w.missingBitmaps == 0 && len(w.annotIndex) > 0
+}
+
 type workerTask struct {
 	load       *loadJob
 	copy       *copyJob
+	edit       *editJob
+	meta       *metaJob
 	clear      bool
 	page       rasterKey
 	metadata   geometryKey
+	annotIndex geometryKey
 	size       geometryKey
 	outline    *outlineJob
 	find       *findJob
@@ -193,8 +292,12 @@ func (w *worker) next() (task workerTask) {
 		task.clear = true
 	case w.load != nil:
 		task.load, w.load = w.load, nil
+	case len(w.edits) > 0:
+		task.edit, w.edits = w.edits[0], w.edits[1:]
 	case w.copy != nil:
 		task.copy, w.copy = w.copy, nil
+	case len(w.meta) > 0:
+		task.meta, w.meta = w.meta[0], w.meta[1:]
 	case w.dimensions.hasWanted():
 		task.size, task.ctx = w.dimensions.nextWanted()
 	case w.shouldReadMetadata():
@@ -203,6 +306,10 @@ func (w *worker) next() (task workerTask) {
 		task.ctx, w.cancelPage = context.WithCancel(context.Background())
 	case len(w.pages) > 0 && w.pages[0] != w.prefetch:
 		w.nextRaster(&task)
+	case w.shouldReadAnnotIndex():
+		task.annotIndex, w.annotIndex = w.annotIndex[0], w.annotIndex[1:]
+		w.inAnnotIndex = task.annotIndex
+		task.ctx, w.cancelPage = context.WithCancel(context.Background())
 	case w.outline != nil:
 		task.outline = w.outline
 	case w.find != nil:
@@ -232,7 +339,7 @@ func (w *worker) nextBatchTile(docID uint64, batch []rasterResult) (rasterKey, c
 		w.cancelPage()
 		w.cancelPage = nil
 	}
-	if w.clear || w.load != nil || w.copy != nil || w.dimensions.hasWanted() || w.shouldReadMetadata() {
+	if w.clear || w.load != nil || len(w.edits) > 0 || w.copy != nil || w.dimensions.hasWanted() || w.shouldReadMetadata() {
 		return rasterKey{}, nil, false
 	}
 	for i, key := range w.pages {
@@ -285,7 +392,19 @@ func (v *Viewer) run() {
 	defer close(w.done)
 	var e *engine
 	var doc *document
-	defer func() { e.Close(doc) }()
+	defer func() {
+		w.mu.Lock()
+		droppedEdits := w.edits
+		droppedMeta := w.meta
+		w.edits, w.meta, w.annotIndex = nil, nil, nil
+		w.mu.Unlock()
+		cancelEditJobs(droppedEdits)
+		cancelMetaJobs(droppedMeta)
+		if v.editor != nil {
+			v.editor.resetWorkerHistory()
+		}
+		e.Close(doc)
+	}()
 	for {
 		select {
 		case <-w.stop:
@@ -295,16 +414,25 @@ func (v *Viewer) run() {
 		task := w.next()
 		switch {
 		case task.clear:
+			if v.editor != nil {
+				v.editor.resetWorkerHistory()
+			}
 			e.Close(doc)
 			doc = nil
 		case task.load != nil:
 			e, doc = v.replaceDocument(e, doc, task.load)
+		case task.edit != nil:
+			task.edit.run(e, doc)
 		case task.copy != nil:
 			v.readSelection(e, doc, task.copy)
+		case task.meta != nil:
+			v.readDocumentMetadata(e, doc, task.meta)
 		case task.size.document != 0:
 			v.readDimension(e, doc, task)
 		case task.metadata.document != 0:
 			v.readMetadata(e, doc, task.metadata, task.ctx)
+		case task.annotIndex.document != 0:
+			v.readAnnotIndex(e, doc, task.annotIndex, task.ctx)
 		case task.outline != nil:
 			v.readOutlineStep(e, doc, task.outline)
 		case task.find != nil:
@@ -354,6 +482,12 @@ func (v *Viewer) replaceDocument(e *engine, old *document, job *loadJob) (*engin
 			continue
 		}
 		if reply.installed {
+			if old != nil {
+				v.worker.cancelStaleEdits(old.ID)
+			}
+			if v.editor != nil {
+				v.editor.resetWorkerHistory()
+			}
 			e.Close(old)
 			return e, doc
 		}

@@ -21,10 +21,13 @@ type demo struct {
 	cancel         context.CancelFunc
 	readID         uint64
 	openCancel     context.CancelFunc
+	openClosed     chan struct{}
 	openGeneration uint64
 	openName       string
 	opening        bool
 	outlineID      uint64
+	metaID         uint64
+	metaLoadedGen  uint64
 
 	status         *ui.Signal[pdf.State]
 	readErr        *ui.Signal[error]
@@ -35,14 +38,27 @@ type demo struct {
 	pageEntry      *ui.Signal[string]
 	findQuery      *ui.Signal[string]
 	showFind       *ui.Signal[bool]
+	showEdit       *ui.Signal[bool]
+	showInfo       *ui.Signal[bool]
 	showOutline    *ui.Signal[bool]
 	outlineWidth   *ui.Signal[float32]
 	outline        *ui.Signal[pdf.OutlineResult]
 	outlineLoading *ui.Signal[bool]
+	docMeta        *ui.Signal[pdf.DocumentMetadata]
 	expanded       *ui.Set[string]
 	outlineRows    *ui.Memo[[]outlineRow]
 	pageField      *ui.TextInputElement
 	findField      *ui.TextInputElement
+	passwordField  *ui.TextInputElement
+	annotField     *ui.TextInputElement
+	annotColorIdx  *ui.Signal[int]
+	annotText      *ui.Signal[string]
+	selectedAnnot  *ui.Signal[pdf.Annotation]
+	textFontSize   *ui.Signal[float32]
+	overlayEdit    *ui.Signal[hostOverlayEdit]
+	overlayText    *ui.Signal[string]
+	overlayField   *ui.TextAreaElement
+	saving         bool
 }
 
 func newDemo() *demo {
@@ -56,11 +72,20 @@ func newDemo() *demo {
 		pageEntry:      ui.NewSignal(""),
 		findQuery:      ui.NewSignal(""),
 		showFind:       ui.NewSignal(false),
+		showEdit:       ui.NewSignal(false),
+		showInfo:       ui.NewSignal(false),
 		showOutline:    ui.NewSignal(true),
 		outlineWidth:   ui.NewSignal[float32](180),
 		outline:        ui.NewSignalFunc(pdf.OutlineResult{}, nil),
 		outlineLoading: ui.NewSignal(false),
+		docMeta:        ui.NewSignal(pdf.DocumentMetadata{}),
 		expanded:       ui.NewSet[string](),
+		annotColorIdx:  ui.NewSignal(0),
+		annotText:      ui.NewSignal(""),
+		selectedAnnot:  ui.NewSignalFunc(pdf.Annotation{}, nil),
+		textFontSize:   ui.NewSignal[float32](12),
+		overlayEdit:    ui.NewSignal(hostOverlayEdit{}),
+		overlayText:    ui.NewSignal(""),
 	}
 }
 
@@ -83,7 +108,14 @@ func (d *demo) start() {
 		Title: "MyGo PDF", Width: 1040, Height: 760, MinWidth: 720, MinHeight: 460,
 		Content: ui.View(d.view),
 	})
-	viewer, err := pdf.NewViewer(d.window, pdf.Options{OnLink: func(url string) { _ = mygo.Shell.OpenExternal(url) }})
+	viewer, err := pdf.NewViewer(d.window, pdf.Options{
+		Editable:         true,
+		FontResolver:     systemFontResolver(),
+		OnLink:           func(url string) { _ = mygo.Shell.OpenExternal(url) },
+		OnEditAnnotation: d.beginOverlayEdit,
+		Overlay:          d.viewOverlay,
+		ContextMenu:      d.contextMenu,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -125,6 +157,12 @@ func (d *demo) setPreview(on bool) {
 	if on == d.preview.Peek() {
 		return
 	}
+	if on {
+		d.cancelOverlayEdit()
+		if ed := d.viewer.Editor(); ed != nil {
+			ed.SetTool(pdf.ToolSelect)
+		}
+	}
 	d.pageEntry.Set(pageLabel(d.status.Peek().Page))
 	d.preview.Set(on)
 }
@@ -136,7 +174,11 @@ func (d *demo) view() {
 	}, nil)
 	ui.Shortcut(ui.Cmd, ui.KeyP, func() { d.setPreview(!d.preview.Peek()) })
 	ui.Shortcut(ui.Cmd, ui.KeyO, d.open)
+	ui.Shortcut(ui.Cmd, ui.KeyS, d.save)
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyS, d.saveAs)
 	ui.Shortcut(ui.Cmd, ui.KeyF, d.focusFind)
+	ui.Shortcut(ui.Cmd, ui.KeyZ, d.undoShortcut)
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ, d.redoShortcut)
 
 	light := readerChrome(ui.LightTheme())
 	dark := readerChrome(ui.DarkTheme())
@@ -149,13 +191,22 @@ func (d *demo) view() {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Show(func() bool { return !d.preview.Get() }, func() {
 			d.toolbar()
+			ui.Show(d.showEdit.Get, d.editBar)
+			ui.Show(d.showInfo.Get, d.infoBar)
 			ui.Show(d.showFind.Get, d.findBar)
 			ui.Divider()
 		})
 		d.loadStatus()
 		ui.Split(d.outlineWidth, d.outlineView, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0), s.Background(canvas)).Children(func() {
-				d.viewer.View()
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0), s.Background(canvas), s.Position(s.Relative)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+					d.viewer.View()
+				})
+				ui.Show(func() bool {
+					st := d.status.Get()
+					return !d.preview.Get() && d.showEdit.Get() &&
+						(d.selectedAnnot.Get().ID != "" || st.Edit.HasPendingCrop || st.Edit.HasPendingImage)
+				}, d.floatingAnnotBar)
 			})
 		}).
 			Reset(180).
@@ -172,11 +223,16 @@ func (d *demo) view() {
 }
 
 func (d *demo) documentName() string {
-	if d.status.Get().PageCount == 0 {
+	st := d.status.Get()
+	if st.PageCount == 0 {
 		return ""
 	}
-	if name := d.displayedName.Get(); name != "" {
-		return name
+	name := d.displayedName.Get()
+	if name == "" {
+		name = "Sample.pdf"
 	}
-	return "Sample.pdf"
+	if st.Edit.Dirty {
+		return name + " *"
+	}
+	return name
 }

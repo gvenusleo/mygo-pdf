@@ -69,11 +69,29 @@ The viewer draws the scrollable PDF and handles selection, links, the context me
 | --- | --- |
 | Page, zoom, fit and rotation | `GoToPage`, `SetZoom`, `SetFit`, `SetRotation` |
 | Bookmarks | `ReadOutline` returns an `OutlineResult` on the UI thread. Render its `Entries` in the host and pass the selected entry back to `GoToOutline`. |
+| Metadata | `ReadMetadata` reads standard `/Info` dictionary fields (`Title`, `Author`, `Subject`, `Keywords`, `Creator`, `Producer`, dates) and delivers `DocumentMetadata` on the UI thread. |
 | Search | `Find` navigates to the next or previous match. Read `State.Find` for progress and results, and call `ClearFind` to clear the highlight. |
-| External actions | Use `Options.OnLink` for validated external URLs. Use `Options.OpenExternal` and `Options.CanOpenExternal` to offer opening the original file. |
+| Selection & menu | `CopySelection` copies the active text selection. Set `Options.ContextMenu` to replace or suppress the built-in read-only right-click menu. |
+| Host overlays | Set `Options.Overlay` to mount host-owned UI over the scrollable canvas (empty areas pass pointer events through). Map page coordinates and scale reactively with `Viewer.PageRectToOverlay`. |
+| External actions | Use `Options.OnLink` for validated external URLs. Use `Options.OpenExternal` and `Options.CanOpenExternal` for the default menu's open-file item. |
 
 Set `Options.MinZoom` and `Options.MaxZoom` when creating the viewer. Each bound is relative to the current fit scale. The bounds must be between 2^-24 and 8, and the range must contain `1`. A zero field uses that bound's default (`0.5` or `4`). The limits apply to gestures, commands and PDF destinations. Read `State.MinZoom` and `State.MaxZoom` to disable host zoom controls at the limits.
 
 Set `Options.Labels` or use `ChineseLabels()` to customize the viewer's built-in labels. The viewer closes with its window. To remove it earlier, call `Close` on the UI thread and wait on `Done` off that thread if you need to wait for native resources to be released.
 
-See the [standalone example](../../examples/viewer) for a complete host with file selection, a toolbar, bookmarks, search and a password prompt.
+## Edit and save a PDF
+
+Set `Options.Editable: true` when creating the viewer, then obtain the UI-thread editor handle with `viewer.Editor()`. Read-only viewers leave `Editable` false and incur no editing overhead.
+
+| Capability | Editor API |
+| --- | --- |
+| Interactive tools and style | `SetTool` (`ToolSelect`, `ToolHighlight`, `ToolUnderline`, `ToolStrikeout`, `ToolNote`, `ToolInk`, `ToolLine`, `ToolRect`, `ToolCircle`, `ToolArrow`, `ToolTextBox`, `ToolImage`, `ToolCrop`), `SetPendingImage`, `ToolStyle`, `SetToolStyle` (non-zero `Color.A` is applied verbatim), `SelectAnnotation`, `SelectedAnnotation`, `DuplicateSelected`, `SetHiddenAnnotation`, `EditingText` (AcroForm text focus), `DeleteSelected`, plus `Options.OnEditAnnotation` for host-owned text/note editing UI |
+| Annotations | `ReadAnnotations`, `HighlightSelection`, `AddAnnotation`, `UpdateAnnotation`, `DeleteAnnotation` |
+| Page operations | `RotatePages`, `CropPage`, `ApplyCrop`, `ResetCrop`, `InsertBlankPage`, `DeletePages`, `MovePages`, `ImportPages`, `FlattenPage` |
+| Content insertion | `InsertText` (set `Options.FontResolver` to return standalone `.ttf` bytes—not `.ttc` collections or CFF `.otf`—invoked on the worker thread), `InsertImage` (accepts `image.Image` or PNG/JPEG bytes, preserving transparency and raw JPEG data) |
+| Interactive forms (AcroForm) | Click and type directly in `ToolSelect` (supporting `Cmd/Ctrl+A/C/X/V` and IME text commits), or use `ReadFormFields` (`Index`, `ExportValue`) and `SetFormField` (`WidgetIndex` for radio groups, `SelectedIndices` for multi-select list boxes) |
+| Undo, redo and saving | `Undo`, `Redo`, `Save`, `ExportPages`, `MarkSaved(saveID)` |
+
+Track `State.HasSelection` and `State.Edit` (`Dirty`, `CanUndo`, `CanRedo`, `CanModify`, `CanAssemble`, `CanAnnotate`, `CanFillForms`, `Dragging`, `Tool`, `Selected`, `SelectedPage`, `HasPendingCrop`, `HasPendingImage`, `Revision`, `Err`) through `OnChange`. `Save` and `ExportPages` execute in FIFO order after any queued edits and stream bytes to a caller-provided `io.Writer` without mutating the loaded input source. Once `Save`, `ExportPages`, `ReadAnnotations`, `ReadFormFields` or `ReadMetadata` returns a non-zero request ID, its callback is guaranteed to run on the UI thread (with an error on cancellation, document switch or closure). To overwrite a local file opened with `LoadReaderAt`, stream the serialized bytes to a temporary file first, detach the reader (for example by switching to `LoadBytes` with `RefreshDocument`) once the write succeeds, wait for the release channel, and atomically rename over the target; for byte-backed documents or saving to a new path, call `MarkSaved(saveID)` with the ID returned by `Save` so concurrent edits made during saving remain marked dirty.
+
+See the [standalone example](../../examples/viewer) for a complete host with file selection, a toolbar, editing tools, bookmarks, search, atomic saving and a password prompt.

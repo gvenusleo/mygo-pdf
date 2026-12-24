@@ -104,7 +104,7 @@ func (v *Viewer) requestDimensions(first, last, prefetch int) {
 
 func (v *Viewer) finishSize(key geometryKey, size pageSize, err error) bool {
 	g := v.layout.Geometry
-	if key.document != v.document || !g.Incremental() {
+	if key.document != v.document || !g.Incremental() || key.page < 0 || key.page >= g.Count() {
 		return false
 	}
 	if g.Exact(key.page) {

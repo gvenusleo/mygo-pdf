@@ -45,11 +45,12 @@ func (v *Viewer) tileViewportPixels() image.Rectangle {
 
 func (v *Viewer) prepareTilePreview(page int, bounds ui.Rect, frame *pageFrame, current []rasterKey) ([]tileDraw, image.Point, float32, bool) {
 	previous := v.tilePreviews[page]
-	if len(previous) == 0 || len(current) > 0 && previous[0].Size == current[0].Size {
+	if len(previous) == 0 || (len(current) > 0 && previous[0].Size == current[0].Size && previous[0].Revision == current[0].Revision) {
 		return nil, image.Point{}, 0, false
 	}
 	size := previous[0].Size
-	if frame != nil && (frame.key.Rotation != v.rotation || frame.key.Size.X >= size.X && frame.key.Size.Y >= size.Y) {
+	if frame != nil && (frame.key.Rotation != v.rotation ||
+		(frame.key.Revision >= v.pageRevision(page) && frame.key.Size.X >= size.X && frame.key.Size.Y >= size.Y)) {
 		return nil, image.Point{}, 0, false
 	}
 	projection := v.projectTiles(bounds)

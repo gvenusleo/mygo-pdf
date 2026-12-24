@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -20,25 +21,90 @@ func pageLabel(page int) string {
 
 func (d *demo) changed(state pdf.State) {
 	prev := d.status.Peek()
-	if state.DisplayedGeneration != prev.DisplayedGeneration {
-		if state.DisplayedGeneration == d.openGeneration && state.DisplayedGeneration != 0 {
+	if state.DisplayedGeneration != prev.DisplayedGeneration || state.PageCount != prev.PageCount {
+		if state.DisplayedGeneration != prev.DisplayedGeneration &&
+			state.DisplayedGeneration == d.openGeneration && state.DisplayedGeneration != 0 {
 			d.displayedName.Set(d.openName)
 		}
 		d.outline.Set(pdf.OutlineResult{})
 		d.outlineID = 0
 		d.outlineLoading.Set(false)
-		d.expanded.Clear()
+		d.cancelOverlayEdit()
+		if state.DisplayedGeneration != prev.DisplayedGeneration {
+			d.expanded.Clear()
+			d.docMeta.Set(pdf.DocumentMetadata{})
+			d.metaID = 0
+			d.metaLoadedGen = 0
+		}
 	}
 	if state.Loading && !prev.Loading {
 		d.outlineLoading.Set(false)
 	}
 	d.status.Set(state)
+	if state.Edit.Selected != prev.Edit.Selected || state.Edit.Revision != prev.Edit.Revision {
+		d.syncSelectedAnnotation(state)
+	}
 	if d.pageField == nil || !d.pageField.Focused() {
 		d.pageEntry.Set(pageLabel(state.Page))
 	}
 	if d.showOutline.Peek() {
 		d.requestOutline()
 	}
+	if d.showInfo.Peek() {
+		d.requestMetadata()
+	}
+}
+
+func (d *demo) toggleInfo() {
+	next := !d.showInfo.Peek()
+	d.showInfo.Set(next)
+	if next {
+		d.requestMetadata()
+	}
+}
+
+func (d *demo) requestMetadata() {
+	st := d.status.Peek()
+	if st.Loading || st.PageCount == 0 || d.metaLoadedGen == st.DisplayedGeneration {
+		return
+	}
+	gen := st.DisplayedGeneration
+	var reqID uint64
+	reqID = d.viewer.ReadMetadata(d.ctx, func(meta pdf.DocumentMetadata, err error) {
+		if reqID != d.metaID || err != nil {
+			return
+		}
+		d.metaLoadedGen = gen
+		d.docMeta.Set(meta)
+	})
+	d.metaID = reqID
+}
+
+func (d *demo) infoBar() {
+	ui.Toolbar(func() {
+		ui.Text(func() string { return formatMetadata(d.docMeta.Get()) }).
+			Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).
+			Tooltip(func() string { return formatMetadata(d.docMeta.Get()) })
+		toolbarButton("Close document info", closeIcon).OnClick(func() { d.showInfo.Set(false) })
+	}).Label("Document metadata").Style(s.Width(s.Fill), s.Gap(6), s.Padding(0, chromeInset, 6))
+}
+
+func formatMetadata(m pdf.DocumentMetadata) string {
+	var parts []string
+	add := func(label, value string) {
+		if value != "" {
+			parts = append(parts, label+": "+value)
+		}
+	}
+	add("Title", m.Title)
+	add("Author", m.Author)
+	add("Subject", m.Subject)
+	add("Creator", m.Creator)
+	add("Producer", m.Producer)
+	if len(parts) == 0 {
+		return "No document metadata"
+	}
+	return strings.Join(parts, "  ·  ")
 }
 
 func (d *demo) requestOutlineIfVisible() {

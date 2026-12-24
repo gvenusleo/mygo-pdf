@@ -52,7 +52,7 @@ func (q *dimensionQueue) hasWanted() bool { return q != nil && len(q.wanted) > 0
 
 func (q *dimensionQueue) nextWanted() (geometryKey, context.Context) {
 	q.inFlight, q.wanted = q.wanted[0], q.wanted[1:]
-	return geometryKey{q.document, q.inFlight}, q.ctx
+	return geometryKey{document: q.document, page: q.inFlight}, q.ctx
 }
 
 func (q *dimensionQueue) hasBackground() bool {
@@ -74,7 +74,7 @@ func (q *dimensionQueue) nextBackground() (geometryKey, context.Context) {
 	if q.hasPrefetch() {
 		q.inFlight = q.prefetch
 	}
-	return geometryKey{q.document, q.inFlight}, q.ctx
+	return geometryKey{document: q.document, page: q.inFlight}, q.ctx
 }
 
 func (v *Viewer) readDimension(e *engine, doc *document, task workerTask) {

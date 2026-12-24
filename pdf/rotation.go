@@ -9,6 +9,9 @@ func (v *Viewer) SetRotation(quarterTurns int) {
 	if v.closed || len(v.pages) == 0 || rotation == v.rotation {
 		return
 	}
+	if v.editor != nil {
+		v.editor.cancelActiveDrag()
+	}
 	anchor, selected := v.centerAnchor(), v.selectedPage()
 	v.rotation = rotation
 	v.stopZoomGesture()
@@ -21,6 +24,9 @@ func (v *Viewer) SetRotation(quarterTurns int) {
 	v.pointer = pointerDrag{}
 	v.clearTiles()
 	v.setRasterDemand(nil, -1, 0, nil)
+	if v.editor != nil {
+		v.editor.refreshHiddenDragBase()
+	}
 	v.redraw()
 }
 

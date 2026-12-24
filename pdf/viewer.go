@@ -1,4 +1,4 @@
-// Package pdf provides a native MyGo PDF viewer backed by PDFium.
+// Package pdf provides a native MyGo PDF viewer and opt-in in-memory editor backed by PDFium.
 package pdf
 
 import (
@@ -36,6 +36,7 @@ type Viewer struct {
 	dimensionErrors    map[int]error
 	rotation           int
 	outlineID          uint64
+	metaID             uint64
 	cancelOutline      context.CancelFunc
 	findState          FindState
 	cancelFind         context.CancelFunc
@@ -47,6 +48,8 @@ type Viewer struct {
 	docContext         context.Context
 	cancelDoc          context.CancelFunc
 	pages              []pageSize
+	pageRev            []uint64
+	editor             *Editor
 	wanted             []rasterKey
 	prefetch           rasterKey
 	missingBitmaps     int
@@ -65,39 +68,54 @@ type Viewer struct {
 	scrollingUp        bool
 	scale              float64
 
-	scrollState   *ui.ScrollState
-	scrollX       float32
-	scrollY       float32
-	scrollPending bool
-	lastOffsetX   float32
-	lastOffsetY   float32
-	hasOffset     bool
-	contentW      *ui.Signal[float32]
-	contentH      *ui.Signal[float32]
-	hasDocument   *ui.Signal[bool]
-	ctx           *ui.Context
-	scrollEl      ui.Element
-	contentEl     ui.Element
-	mounted       bool
-	mountID       uint64
-	placing       bool
-	pageNodes     map[pageNodeKey]*pageNode
-	placePass     int
-	tileRev       uint64
-	currentDemand pageRasterDemand
-	cancelZoom    func()
-	navigation    pageNavigation
-	layout        pageLayout
-	width         float32
-	height        float32
-	gap           float32
-	themeGap      float32
-	zoom          float32
-	zoomGesture   zoomGesture
-	measured      bool
-	selection     textRange
-	pointer       pointerDrag
-	hasSelection  bool
+	scrollState    *ui.ScrollState
+	scrollX        float32
+	scrollY        float32
+	scrollPending  bool
+	lastOffsetX    float32
+	lastOffsetY    float32
+	hasOffset      bool
+	contentW       *ui.Signal[float32]
+	contentH       *ui.Signal[float32]
+	hasDocument    *ui.Signal[bool]
+	layoutRev      *ui.Signal[uint64]
+	lastOverlayKey overlayLayoutKey
+	ctx            *ui.Context
+	scrollEl       ui.Element
+	contentEl      ui.Element
+	overlayEl      ui.Element
+	mounted        bool
+	mountID        uint64
+	placing        bool
+	pageNodes      map[pageNodeKey]*pageNode
+	placePass      int
+	tileRev        uint64
+	currentDemand  pageRasterDemand
+	cancelZoom     func()
+	navigation     pageNavigation
+	layout         pageLayout
+	width          float32
+	height         float32
+	gap            float32
+	themeGap       float32
+	zoom           float32
+	zoomGesture    zoomGesture
+	measured       bool
+	selection      textRange
+	pointer        pointerDrag
+	hasSelection   bool
+}
+
+type overlayLayoutKey struct {
+	doc      uint64
+	editRev  uint64
+	pages    int
+	rotation int
+	scale    float64
+	width    float32
+	height   float32
+	viewW    float32
+	viewH    float32
 }
 
 type pageNodeKey struct {
@@ -119,26 +137,27 @@ type pageNode struct {
 }
 
 type pagePaintState struct {
-	doc      uint64
-	frame    *pageFrame
-	data     *geometry
-	rotation int
-	w, h     float32
-	deferred bool
-	tileAll  bool
-	scale    float64
-	hasTiles bool
-	tileRev  uint64
-	pageX    float32
-	pageY    float32
-	scrollX  float32
-	scrollY  float32
-	viewW    float32
-	viewH    float32
-	match    *pdfium.Match
-	hasSel   bool
-	selFirst textPoint
-	selLast  textPoint
+	doc        uint64
+	frame      *pageFrame
+	data       *geometry
+	rotation   int
+	w, h       float32
+	deferred   bool
+	tileAll    bool
+	scale      float64
+	hasTiles   bool
+	tileRev    uint64
+	pageX      float32
+	pageY      float32
+	scrollX    float32
+	scrollY    float32
+	viewW      float32
+	viewH      float32
+	match      *pdfium.Match
+	hasSel     bool
+	selFirst   textPoint
+	selLast    textPoint
+	overlayRev uint64
 }
 
 type linkNode struct {
@@ -174,6 +193,9 @@ func (v *Viewer) ensureViewState() {
 	if v.contentH == nil {
 		v.contentH = ui.NewSignal[float32](v.layout.Height).OwnedWrite()
 	}
+	if v.layoutRev == nil {
+		v.layoutRev = ui.NewSignal[uint64](0).OwnedWrite()
+	}
 	if v.hasDocument == nil {
 		v.hasDocument = ui.NewSignal(len(v.pages) > 0).OwnedWrite()
 	} else {
@@ -208,7 +230,10 @@ func (v *Viewer) finishLoad(doc *document, plan loadPlan, frames []*pageFrame, e
 		page = 1
 	}
 	v.docContext, v.cancelDoc = context.WithCancel(context.Background())
-	v.document, v.pages = doc.ID, doc.Pages
+	v.document, v.pages, v.pageRev = doc.ID, doc.Pages, nil
+	if v.editor != nil {
+		v.editor.resetForDocument(doc.ID, doc.CanModify(), doc.CanAssemble(), doc.CanAnnotate(), doc.CanFillForms())
+	}
 	v.pendingNavigation, v.dimensionErrors = nil, nil
 	v.worker.startDimensions(plan, v.docContext)
 	v.hasSelection, v.pointer = false, pointerDrag{}
@@ -262,7 +287,10 @@ func (v *Viewer) clearDocument() {
 		v.cancelDoc()
 		v.docContext, v.cancelDoc = nil, nil
 	}
-	v.document, v.pages, v.wanted = 0, nil, nil
+	v.document, v.pages, v.pageRev, v.wanted = 0, nil, nil, nil
+	if v.editor != nil {
+		v.editor.resetForDocument(0, false, false, false, false)
+	}
 	v.prefetch = rasterKey{}
 	v.missingBitmaps = 0
 	v.interactionErr = nil

@@ -237,7 +237,7 @@ func TestGeometryOutlivesRasterAndRejectsOldDocument(t *testing.T) {
 	}
 	next := v.LoadBytes(t.Context(), samplePDF(3), RefreshDocument)
 	await(t, updates, view, func() bool { return v.document == next })
-	if v.finishMetadata(geometryKey{old, 0}, data, nil) || v.metadata[0].data == data {
+	if v.finishMetadata(geometryKey{document: old, page: 0}, data, nil) || v.metadata[0].data == data {
 		t.Fatal("old page geometry was applied after refresh")
 	}
 }
@@ -646,23 +646,23 @@ func assertCleanTester(t *testing.T, view *ui.Tester) {
 	view.Close()
 }
 
-func testEngine(t *testing.T) func() (*engine, error) {
-	t.Helper()
+func testEngine(tb testing.TB) func() (*engine, error) {
+	tb.Helper()
 	name, err := pdfium.LibraryName()
 	if err != nil {
-		t.Skip(err)
+		tb.Skip(err)
 	}
 	path := os.Getenv("MYGO_PDF_TEST_LIBRARY")
 	if path == "" {
 		path, err = filepath.Abs(filepath.Join("..", "build", "test-resources", runtime.GOOS+"-"+runtime.GOARCH, "pdfium", name))
 		if err != nil {
-			t.Fatal(err)
+			tb.Fatal(err)
 		}
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			if os.Getenv("MYGO_PDF_REQUIRE_INTEGRATION") == "1" {
-				t.Fatalf("PDFium integration requires %s", path)
+				tb.Fatalf("PDFium integration requires %s", path)
 			}
-			t.Skip("local PDFium resources have not been prepared")
+			tb.Skip("local PDFium resources have not been prepared")
 		}
 	}
 	return func() (*engine, error) { return pdfium.LoadEngine(path) }

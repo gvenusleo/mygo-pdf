@@ -40,26 +40,67 @@ type viewerCommandClient struct {
 func (viewerCommandClient) TextForRange(r ui.TextInputRange) (string, ui.TextInputRange) {
 	return "", ui.TextInputRange{}
 }
-func (viewerCommandClient) Selection() ui.TextInputSelection                            { return ui.TextInputSelection{} }
-func (viewerCommandClient) MarkedRange() (ui.TextInputRange, bool)                      { return ui.TextInputRange{}, false }
-func (viewerCommandClient) ReplaceText(*ui.TextInputRange, string)                      {}
+func (viewerCommandClient) Selection() ui.TextInputSelection       { return ui.TextInputSelection{} }
+func (viewerCommandClient) MarkedRange() (ui.TextInputRange, bool) { return ui.TextInputRange{}, false }
+func (c viewerCommandClient) ReplaceText(_ *ui.TextInputRange, text string) {
+	if c.v.editor != nil && c.v.editor.formTextFocused && text != "" {
+		c.v.editor.dispatchFormReplaceText(text)
+	}
+}
 func (viewerCommandClient) SetMarkedText(*ui.TextInputRange, string, ui.TextInputRange) {}
 func (viewerCommandClient) UnmarkText()                                                 {}
 func (viewerCommandClient) BoundsForRange(ui.TextInputRange) (ui.Rect, ui.TextInputRange, bool) {
 	return ui.Rect{}, ui.TextInputRange{}, false
 }
 func (viewerCommandClient) IndexForPoint(ui.Point) (int, bool) { return 0, false }
-func (viewerCommandClient) NoInputMethod() bool                { return true }
-func (viewerCommandClient) ReadOnly() bool                     { return true }
+func (c viewerCommandClient) NoInputMethod() bool {
+	return c.v.editor == nil || !c.v.editor.formTextFocused
+}
+func (c viewerCommandClient) ReadOnly() bool {
+	return c.v.editor == nil || !c.v.editor.formTextFocused
+}
 
 func (c viewerCommandClient) Command(name string, run bool) bool {
-	if name != "copy" || !c.v.hasSelection {
+	if c.v.editor != nil && c.v.editor.formTextFocused {
+		switch name {
+		case "selectAll":
+			if run {
+				c.v.editor.dispatchFormSelectAll()
+			}
+			return true
+		case "copy":
+			if run {
+				c.v.editor.dispatchFormCopy(c.v.ctx, false)
+			}
+			return true
+		case "cut":
+			if run {
+				c.v.editor.dispatchFormCopy(c.v.ctx, true)
+			}
+			return true
+		case "paste":
+			if run {
+				c.v.editor.dispatchFormPaste(c.v.ctx)
+			}
+			return true
+		}
+	}
+	if name != "copy" {
 		return false
 	}
-	if run {
-		c.v.copySelection(c.v.ctx)
+	if c.v.hasSelection {
+		if run {
+			c.v.copySelection(c.v.ctx)
+		}
+		return true
 	}
-	return true
+	if c.v.editor != nil && c.v.editor.canCopySelected() {
+		if run {
+			c.v.editor.copySelected(c.v.ctx)
+		}
+		return true
+	}
+	return false
 }
 
 type viewportPlacer struct {
@@ -97,7 +138,7 @@ func (v *Viewer) View() ui.Element {
 func (v *Viewer) mountViewport(c *ui.Context, withMenu bool) {
 	mount := v.mountID + 1
 	v.mountID = mount
-	var scroll, content ui.Element
+	var scroll, content, overlay ui.Element
 	box := ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0))
 	box.Children(func() {
 		scroll = ui.ScrollView().
@@ -117,10 +158,18 @@ func (v *Viewer) mountViewport(c *ui.Context, withMenu bool) {
 			content = ui.Box().
 				Style(s.NoShrink(true), s.Width(v.contentW), s.Height(v.contentH)).
 				Placer(viewerPlacer{v: v, mountID: mount})
+			if v.options.Overlay != nil {
+				content.Children(func() {
+					overlay = ui.Box().
+						Style(s.Position(s.Relative), s.ZIndex(1)).
+						PassThrough(true).
+						Children(v.options.Overlay)
+				})
+			}
 		})
 	})
 	box.Placer(viewportPlacer{v: v, mountID: mount, scroll: scroll, content: content})
-	v.ctx, v.scrollEl, v.contentEl, v.mounted = c, scroll, content, true
+	v.ctx, v.scrollEl, v.contentEl, v.overlayEl, v.mounted = c, scroll, content, overlay, true
 	v.hasOffset = false
 	v.pageNodes = make(map[pageNodeKey]*pageNode)
 	if v.scrollX != 0 || v.scrollY != 0 {
@@ -141,6 +190,7 @@ func (v *Viewer) mountViewport(c *ui.Context, withMenu bool) {
 		v.ctx = nil
 		v.scrollEl = ui.Element{}
 		v.contentEl = ui.Element{}
+		v.overlayEl = ui.Element{}
 		clear(v.pageNodes)
 		v.pageNodes = nil
 		v.focusedLink = semanticLinkKey{}
@@ -190,6 +240,7 @@ func (v *Viewer) place(w, h float32) {
 	v.syncScrollOnPlace(scrollLayout.X-contentLayout.X, scrollLayout.Y-contentLayout.Y, scrollLayout.W > 0 && scrollLayout.H > 0)
 	v.contentW.Set(v.layout.Width)
 	v.contentH.Set(v.layout.Height)
+	v.syncOverlayLayout()
 
 	if v.selectedPage() == 0 {
 		v.navigation = pageNavigation{}
@@ -202,6 +253,9 @@ func (v *Viewer) place(w, h float32) {
 		for k, node := range v.pageNodes {
 			node.el.Remove()
 			delete(v.pageNodes, k)
+		}
+		if v.overlayEl.Valid() {
+			v.overlayEl.Place(0, 0, 0, 0)
 		}
 		return
 	}
@@ -224,6 +278,9 @@ func (v *Viewer) place(w, h float32) {
 
 	demand := v.requestVisible(first, last)
 	v.currentDemand = demand
+	if v.editor != nil {
+		v.editor.ensureVisibleAnnotations(first, last)
+	}
 	v.notify()
 
 	v.reconcilePages(first, last, demand)
@@ -264,6 +321,31 @@ func (v *Viewer) syncScrollOnPlace(offsetX, offsetY float32, ready bool) {
 	v.lastOffsetX, v.lastOffsetY, v.hasOffset = offsetX, offsetY, true
 }
 
+func (v *Viewer) syncOverlayLayout() {
+	if v.layoutRev == nil {
+		return
+	}
+	var editRev uint64
+	if v.editor != nil {
+		editRev = v.editor.revision
+	}
+	key := overlayLayoutKey{
+		doc:      v.document,
+		editRev:  editRev,
+		pages:    len(v.pages),
+		rotation: v.rotation,
+		scale:    v.layout.Scale,
+		width:    v.layout.Width,
+		height:   v.layout.Height,
+		viewW:    v.width,
+		viewH:    v.height,
+	}
+	if key != v.lastOverlayKey {
+		v.lastOverlayKey = key
+		v.layoutRev.Set(v.layoutRev.Peek() + 1)
+	}
+}
+
 func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 	v.placePass++
 	doc := v.document
@@ -275,7 +357,11 @@ func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 	}
 	// Create missing pages and move pages added ahead of existing children into
 	// reading order without rebuilding already-visible pages or disturbing focus.
+	// Keep host overlayEl as the last child so host overlays always paint above pages.
 	var nextEl ui.Element
+	if v.overlayEl.Valid() {
+		nextEl = v.overlayEl
+	}
 	for i := last; i >= first; i-- {
 		key := pageNodeKey{doc, i}
 		node := v.pageNodes[key]
@@ -304,6 +390,9 @@ func (v *Viewer) reconcilePages(first, last int, demand pageRasterDemand) {
 			node.el.Repaint()
 		}
 	}
+	if v.overlayEl.Valid() {
+		v.overlayEl.Place(0, 0, v.layout.Width, v.layout.Height)
+	}
 }
 
 func (v *Viewer) buildPagePaintState(doc uint64, index int, r ui.Rect, frame *pageFrame, data *geometry, demand pageRasterDemand) pagePaintState {
@@ -330,28 +419,33 @@ func (v *Viewer) buildPagePaintState(doc uint64, index int, r ui.Rect, frame *pa
 			selLast = v.selection.Last
 		}
 	}
+	var overlayRev uint64
+	if v.editor != nil {
+		overlayRev = v.editor.overlayRev
+	}
 	return pagePaintState{
-		doc:      doc,
-		frame:    frame,
-		data:     data,
-		rotation: v.rotation,
-		w:        r.W,
-		h:        r.H,
-		deferred: demand.preview.Scale != 0,
-		tileAll:  demand.tileAll,
-		scale:    v.scale,
-		hasTiles: hasTiles,
-		tileRev:  tileRev,
-		pageX:    pageX,
-		pageY:    pageY,
-		scrollX:  scrollX,
-		scrollY:  scrollY,
-		viewW:    viewW,
-		viewH:    viewH,
-		match:    match,
-		hasSel:   hasSel,
-		selFirst: selFirst,
-		selLast:  selLast,
+		doc:        doc,
+		frame:      frame,
+		data:       data,
+		rotation:   v.rotation,
+		w:          r.W,
+		h:          r.H,
+		deferred:   demand.preview.Scale != 0,
+		tileAll:    demand.tileAll,
+		scale:      v.scale,
+		hasTiles:   hasTiles,
+		tileRev:    tileRev,
+		pageX:      pageX,
+		pageY:      pageY,
+		scrollX:    scrollX,
+		scrollY:    scrollY,
+		viewW:      viewW,
+		viewH:      viewH,
+		match:      match,
+		hasSel:     hasSel,
+		selFirst:   selFirst,
+		selLast:    selLast,
+		overlayRev: overlayRev,
 	}
 }
 
@@ -424,7 +518,7 @@ func (v *Viewer) updatePageTilePreviews(page int, bounds ui.Rect, frame *pageFra
 		return
 	}
 	if len(v.tilePreviews[page]) > 0 {
-		full := v.layout.rasterKey(v.document, page, render.FullPageResolution(v.scale))
+		full := v.pageRasterKey(v.layout, page, render.FullPageResolution(v.scale))
 		if !deferred && !demand.tileAll && !v.needsTiles(page, full) && frame != nil && frame.key == full {
 			delete(v.tilePreviews, page)
 			v.tileRev++
@@ -441,6 +535,10 @@ func (v *Viewer) updatePageTilePreviews(page int, bounds ui.Rect, frame *pageFra
 
 func (v *Viewer) contextMenu(m *ui.Menu, c *ui.Context) {
 	if v.closed || len(v.pages) == 0 {
+		return
+	}
+	if v.options.ContextMenu != nil {
+		v.options.ContextMenu(m)
 		return
 	}
 	doc := v.document
@@ -491,10 +589,21 @@ func (v *Viewer) paintPage(p *ui.Painter, bounds ui.Rect, doc uint64, index int)
 	}
 	frame := v.cache[index].frame
 	v.paintPageBitmaps(p, bounds, v.layout.page(index), index, frame, v.currentDemand)
-	if frame != nil {
+	var base *dragBaseFrame
+	if v.editor != nil {
+		base = v.editor.dragBaseForPage(doc, index)
+	}
+	if base != nil {
+		paintRegionBitmap(p, bounds, base.fullSize, base.region, base.under)
+	}
+	hasContent := frame != nil || base != nil || len(v.tileKeysForPage(index)) > 0 || len(v.tilePreviews[index]) > 0
+	if hasContent {
 		v.paintFindHighlight(p, index, bounds)
 		if data := v.metadata[index].data; data != nil {
 			v.paintSelectionHighlight(p, index, data, bounds)
+		}
+		if v.editor != nil {
+			v.editor.paintPageOverlay(p, index, bounds)
 		}
 	}
 }
@@ -509,8 +618,18 @@ func (v *Viewer) paintPageBitmaps(p *ui.Painter, bounds, pageRect ui.Rect, page 
 		v.paintTiles(p, bounds, page, current)
 		return
 	}
+	// When only the page revision changed at identical tile resolution (during an edit),
+	// keep painting the previous tile grid with exact paintTiles coordinates until all
+	// updated tiles arrive—avoiding viewport rounding shifts and partial-tile tearing.
+	if !deferred && len(current) > 0 {
+		if prev := v.tilePreviews[page]; len(prev) > 0 && prev[0].Size == current[0].Size && prev[0].Revision != current[0].Revision {
+			if v.paintSameSizeTileTransition(p, bounds, page, frame, current, prev) {
+				return
+			}
+		}
+	}
 	if len(v.tilePreviews[page]) > 0 {
-		full := v.layout.rasterKey(v.document, page, render.FullPageResolution(v.scale))
+		full := v.pageRasterKey(v.layout, page, render.FullPageResolution(v.scale))
 		if deferred || demand.tileAll || v.needsTiles(page, full) || frame == nil || frame.key != full {
 			if draws, origin, pixel, ok := v.prepareTilePreview(page, pageRect, frame, current); ok {
 				paintTilePreview(p, bounds, draws, origin, pixel)
@@ -522,6 +641,43 @@ func (v *Viewer) paintPageBitmaps(p *ui.Painter, bounds, pageRect ui.Rect, page 
 		v.paintPreviewImage(p, frame, bounds)
 	}
 	v.paintTiles(p, bounds, page, current)
+}
+
+func (v *Viewer) paintSameSizeTileTransition(p *ui.Painter, bounds ui.Rect, page int, fallback *pageFrame, current, prev []rasterKey) bool {
+	prevByTile := make(map[image.Rectangle]*pageFrame, len(prev))
+	for _, pk := range prev {
+		if f := v.tiles[pk].frame; f != nil {
+			prevByTile[pk.Tile] = f
+		}
+	}
+	if len(prevByTile) == 0 {
+		return false
+	}
+	// If any visible tile slot is missing from the previous grid (e.g. user scrolled
+	// mid-edit), paint the whole-page fallback underneath to avoid gaps.
+	missingSlot := false
+	for _, k := range current {
+		if prevByTile[k.Tile] == nil && v.tiles[k].frame == nil {
+			missingSlot = true
+			break
+		}
+	}
+	if missingSlot && fallback != nil {
+		v.paintPreviewImage(p, fallback, bounds)
+	}
+	for _, key := range current {
+		// Hold the consistent previous-revision tile until tilesCoverViewport flips
+		// atomically, preventing partial double-blending under pendingOverlay.
+		f := prevByTile[key.Tile]
+		if f == nil {
+			f = v.tiles[key].frame
+		}
+		if f == nil {
+			continue
+		}
+		paintOneTile(p, bounds, key, f)
+	}
+	return true
 }
 
 func (v *Viewer) paintPreviewImage(p *ui.Painter, frame *pageFrame, bounds ui.Rect) {
@@ -562,62 +718,54 @@ func (v *Viewer) tileGridCoversViewport(bounds ui.Rect, size image.Point, keys [
 
 func (v *Viewer) paintTiles(p *ui.Painter, bounds ui.Rect, page int, keys []rasterKey) {
 	for _, key := range keys {
+		if key.Page != page {
+			continue
+		}
 		frame := v.tiles[key].frame
-		if key.Page != page || frame == nil {
+		if frame == nil {
 			continue
 		}
-		x, y := bounds.W/float32(key.Size.X), bounds.H/float32(key.Size.Y)
-		// Painter snaps both images and fills to the same device pixel grid.
-		x0 := bounds.X + float32(key.Tile.Min.X)*x
-		y0 := bounds.Y + float32(key.Tile.Min.Y)*y
-		x1 := bounds.X + float32(key.Tile.Max.X)*x
-		y1 := bounds.Y + float32(key.Tile.Max.Y)*y
-		dst := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
-		if frame.solid {
-			p.Fill(dst, frame.solidColor, 0)
-			continue
-		}
-		p.Image(frame.bitmap, dst, ui.FillBox)
+		paintOneTile(p, bounds, key, frame)
 	}
+}
+
+func regionDstRect(bounds ui.Rect, fullSize image.Point, region image.Rectangle) ui.Rect {
+	x, y := bounds.W/float32(fullSize.X), bounds.H/float32(fullSize.Y)
+	x0 := bounds.X + float32(region.Min.X)*x
+	y0 := bounds.Y + float32(region.Min.Y)*y
+	x1 := bounds.X + float32(region.Max.X)*x
+	y1 := bounds.Y + float32(region.Max.Y)*y
+	return ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+func paintRegionBitmap(p *ui.Painter, bounds ui.Rect, fullSize image.Point, region image.Rectangle, bmp *ui.Bitmap) {
+	if bmp == nil || fullSize.X <= 0 || fullSize.Y <= 0 || region.Empty() {
+		return
+	}
+	p.Image(bmp, regionDstRect(bounds, fullSize, region), ui.FillBox)
+}
+
+func paintOneTile(p *ui.Painter, bounds ui.Rect, key rasterKey, frame *pageFrame) {
+	dst := regionDstRect(bounds, key.Size, key.Tile)
+	if frame.solid {
+		p.Fill(dst, frame.solidColor, 0)
+		return
+	}
+	p.Image(frame.bitmap, dst, ui.FillBox)
 }
 
 func (v *Viewer) paintSelectionHighlight(p *ui.Painter, page int, data *geometry, bounds ui.Rect) {
 	if !v.hasSelection || page < v.selection.First.Page || page > v.selection.Last.Page {
 		return
 	}
-	start, end := 0, len(data.Chars)
-	if page == v.selection.First.Page {
-		start = min(v.selection.First.Index, end)
-	}
-	if page == v.selection.Last.Page {
-		end = min(end, v.selection.Last.Index+1)
-	}
 	color := s.Palette.Selection
 	canonicalBounds := bounds
 	if v.rotation%2 != 0 {
 		canonicalBounds.W, canonicalBounds.H = bounds.H, bounds.W
 	}
-	var line, previous ui.Rect
-	var wasVertical bool
-	for i := min(start, end); i < end; i++ {
-		rect, vertical := ui.Rect(data.Chars[i]), false
-		if i < len(data.Selection) {
-			box := data.Selection[i]
-			rect, vertical = ui.Rect(box.Rect), box.Vertical
-		}
-		if rect.W <= 0 || rect.H <= 0 {
-			continue
-		}
-		if line.W > 0 && vertical == wasVertical && sameSelectionLine(previous, rect, canonicalBounds, vertical) {
-			x, y := min(line.X, rect.X), min(line.Y, rect.Y)
-			line = ui.Rect{X: x, Y: y, W: max(line.X+line.W, rect.X+rect.W) - x, H: max(line.Y+line.H, rect.Y+rect.H) - y}
-		} else {
-			v.paintHighlight(p, pdfium.Rect(line), bounds, color)
-			line = rect
-		}
-		previous, wasVertical = rect, vertical
-	}
-	v.paintHighlight(p, pdfium.Rect(line), bounds, color)
+	forEachSelectionLine(page, v.selection, data, canonicalBounds, func(line ui.Rect) {
+		v.paintHighlight(p, pdfium.Rect(line), bounds, color)
+	})
 }
 
 func sameSelectionLine(a, b, page ui.Rect, vertical bool) bool {
