@@ -693,7 +693,7 @@ func TestAnnotModDateAndWrapBreaks(t *testing.T) {
 	}
 	mu.Lock()
 	page, release := e.acquirePage(doc, 0)
-	annot, idx := e.findAnnotByID(page, 0, "m-test")
+	annot, idx := e.findAnnotByID(doc, page, 0, "m-test")
 	var mVal string
 	if idx >= 0 {
 		mVal = e.annotString(annot, "M")

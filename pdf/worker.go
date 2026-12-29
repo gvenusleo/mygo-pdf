@@ -223,7 +223,11 @@ func cancelEditJobs(jobs []*editJob) {
 func cancelMetaJobs(jobs []*metaJob) {
 	for _, j := range jobs {
 		if j != nil && j.finish != nil {
-			j.finish(DocumentMetadata{}, ErrNotEditable)
+			err := j.ctx.Err()
+			if err == nil {
+				err = ErrDocumentClosed
+			}
+			j.finish(DocumentMetadata{}, err)
 		}
 	}
 }

@@ -32,6 +32,9 @@ var (
 	ErrLimit = pdfium.ErrLimit
 	// ErrNotEditable indicates that editing is disabled or no document is displayed.
 	ErrNotEditable = errors.New("viewer editing is disabled or no document is loaded")
+	// ErrDocumentClosed indicates that a pending document request was superseded
+	// by a document replacement, Clear, or viewer closure.
+	ErrDocumentClosed = errors.New("document was closed or replaced")
 	// ErrPermission indicates that the PDF permissions disallow the requested edit.
 	ErrPermission = pdfium.ErrPermission
 	// ErrInvalidPage indicates a page number outside the document's bounds.

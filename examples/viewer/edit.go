@@ -1,20 +1,17 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/gvenusleo/mygo-pdf/pdf"
 )
+
+const maxPickedImageBytes = 64 << 20
 
 type editToolItem struct {
 	label string
@@ -62,248 +59,6 @@ func (d *demo) editVisibilityChanged() {
 			ed.SetTool(pdf.ToolSelect)
 		}
 	}
-}
-
-type hostOverlayEdit struct {
-	active     bool
-	page       int
-	kind       pdf.AnnotationKind
-	annotID    pdf.AnnotationID
-	origText   string
-	rect       pdf.PageRect
-	color      pdf.RGBA
-	fillColor  pdf.RGBA
-	hasFill    bool
-	fontSize   float32
-	fontFamily string
-}
-
-func (d *demo) beginOverlayEdit(req pdf.EditRequest) {
-	prev := d.overlayEdit.Peek()
-	prevField := d.overlayField
-	d.commitOverlayEdit()
-	ed := d.viewer.Editor()
-	if ed == nil {
-		return
-	}
-	ov := hostOverlayEdit{
-		active:   true,
-		page:     req.Page,
-		kind:     req.Kind,
-		rect:     req.Rect,
-		color:    pdf.RGBA{R: 20, G: 20, B: 20, A: 255},
-		fontSize: d.textFontSize.Peek(),
-	}
-	if idx := d.annotColorIdx.Peek(); idx > 0 && idx < len(editSwatches) {
-		ov.color = editSwatches[idx].color
-	}
-	if req.Annotation != nil {
-		a := *req.Annotation
-		ov.annotID = a.ID
-		ov.origText = a.Contents
-		ov.rect = a.Rect
-		if a.Color.A > 0 {
-			ov.color = a.Color
-		}
-		ov.fillColor = a.FillColor
-		ov.hasFill = a.HasFill
-		if a.FontSize > 0 {
-			ov.fontSize = a.FontSize
-		}
-		ov.fontFamily = a.FontFamily
-		if a.Kind == pdf.AnnotationTextBox {
-			ed.SetHiddenAnnotation(a.ID)
-		}
-	}
-	d.overlayText.Set(ov.origText)
-	d.overlayEdit.Set(ov)
-	ui.Flush()
-	// When switching directly between two overlays of the same kind, ui.Show
-	// keeps the existing mounted TextArea instead of re-running its builder.
-	if d.overlayField == nil && prev.active && prev.kind == req.Kind && prevField != nil && prevField.Valid() {
-		d.overlayField = prevField
-	}
-	if d.overlayField != nil && d.overlayField.Valid() {
-		d.overlayField.Focus()
-		end := len(ov.origText)
-		d.overlayField.SetTextSelection(end, end)
-	}
-}
-
-func (d *demo) cancelOverlayEdit() {
-	ov := d.overlayEdit.Peek()
-	if !ov.active {
-		return
-	}
-	d.overlayEdit.Set(hostOverlayEdit{})
-	d.overlayField = nil
-	if ed := d.viewer.Editor(); ed != nil {
-		ed.SetHiddenAnnotation("")
-	}
-}
-
-func (d *demo) commitOverlayEdit() {
-	ov := d.overlayEdit.Peek()
-	if !ov.active {
-		return
-	}
-	d.overlayEdit.Set(hostOverlayEdit{})
-	d.overlayField = nil
-	ed := d.viewer.Editor()
-	if ed == nil {
-		return
-	}
-	ed.SetHiddenAnnotation("")
-	text := strings.TrimRight(d.overlayText.Peek(), "\r\n")
-	if ov.kind == pdf.AnnotationNote {
-		if ov.annotID != "" && text != ov.origText {
-			d.runEdit(ed.UpdateAnnotation(d.ctx, ov.page, ov.annotID, pdf.AnnotationPatch{Contents: &text}))
-		}
-		return
-	}
-	if ov.annotID == "" {
-		if strings.TrimSpace(text) == "" {
-			return
-		}
-		_, err := ed.AddAnnotation(d.ctx, ov.page, pdf.AnnotationSpec{
-			Kind:      pdf.AnnotationTextBox,
-			Rect:      ov.rect,
-			Color:     ov.color,
-			FillColor: ov.fillColor,
-			HasFill:   ov.hasFill,
-			FontSize:  ov.fontSize,
-			Contents:  text,
-		})
-		d.runEdit(err)
-		return
-	}
-	if text != ov.origText {
-		d.runEdit(ed.UpdateAnnotation(d.ctx, ov.page, ov.annotID, pdf.AnnotationPatch{Contents: &text}))
-	}
-}
-
-func (d *demo) viewOverlay() {
-	ui.Show(func() bool {
-		ov := d.overlayEdit.Get()
-		return ov.active && ov.kind == pdf.AnnotationNote
-	}, d.viewNoteOverlay)
-	ui.Show(func() bool {
-		ov := d.overlayEdit.Get()
-		return ov.active && ov.kind == pdf.AnnotationTextBox
-	}, d.viewTextBoxOverlay)
-}
-
-func (d *demo) viewTextBoxOverlay() {
-	const border = float32(1.5)
-	rectOf := func() (hostOverlayEdit, ui.Rect, float32) {
-		ov := d.overlayEdit.Get()
-		vr, sc, ok := d.viewer.PageRectToOverlay(ov.page, ov.rect)
-		if !ok {
-			return ov, ui.Rect{}, 1
-		}
-		return ov, vr, sc
-	}
-	var focusedOnce bool
-	ta := ui.TextArea(d.overlayText).
-		Placeholder("Type text…").
-		OnSubmit(d.commitOverlayEdit)
-	ta.Label("Text annotation").
-		Style(
-			s.Position(s.Absolute),
-			s.MinWidth(0), s.MinHeight(0),
-			s.Left(func() float32 { _, vr, _ := rectOf(); return vr.X - border }),
-			s.Top(func() float32 { _, vr, _ := rectOf(); return vr.Y - border }),
-			s.Width(func() float32 { _, vr, _ := rectOf(); return max(vr.W+2*border, 80) }),
-			s.Height(func() float32 {
-				ov, vr, sc := rectOf()
-				fontPx := max(float32(4), ov.fontSize*sc)
-				return max(vr.H+2*border, fontPx*1.5+8*sc+2*border)
-			}),
-			s.Background(func() s.Color {
-				ov := d.overlayEdit.Get()
-				if ov.hasFill && ov.fillColor.A > 0 {
-					return s.RGBA(ov.fillColor.R, ov.fillColor.G, ov.fillColor.B, float32(ov.fillColor.A)/255)
-				}
-				return s.Palette.Surface
-			}),
-			s.TextColor(func() s.Color {
-				ov := d.overlayEdit.Get()
-				return s.RGBA(ov.color.R, ov.color.G, ov.color.B, float32(ov.color.A)/255)
-			}),
-			s.Font(func() string {
-				ov := d.overlayEdit.Get()
-				if ov.fontFamily != "" || hasNonASCII(d.overlayText.Get()) {
-					if fam := systemCJKFontFamily(); fam != "" {
-						return fam
-					}
-					if ov.fontFamily != "" {
-						return ov.fontFamily
-					}
-				}
-				return "Helvetica"
-			}),
-			s.FontSize(func() float32 { ov, _, sc := rectOf(); return max(float32(4), ov.fontSize*sc) }),
-			s.LineHeight(1.25),
-			s.Padding(func() float32 { _, _, sc := rectOf(); return 4 * sc }),
-			s.BorderWidth(border),
-			s.BorderColor(s.Palette.Accent),
-			s.Radius(4),
-		).
-		OnFocus(func(focused bool) {
-			if focused {
-				focusedOnce = true
-			} else if focusedOnce && d.overlayEdit.Peek().active {
-				d.commitOverlayEdit()
-			}
-		}).
-		OnShortcut(0, ui.KeyEscape, d.cancelOverlayEdit)
-	d.overlayField = ta
-}
-
-func (d *demo) viewNoteOverlay() {
-	const popoverW = float32(220)
-	rectOf := func() (hostOverlayEdit, ui.Rect) {
-		ov := d.overlayEdit.Get()
-		vr, _, ok := d.viewer.PageRectToOverlay(ov.page, ov.rect)
-		if !ok {
-			return ov, ui.Rect{}
-		}
-		return ov, vr
-	}
-	ui.Column().
-		Style(
-			s.Position(s.Absolute),
-			s.Left(func() float32 {
-				ov, vr := rectOf()
-				// Flip to the left of the note icon when placed on the right side
-				// so the popover stays inside the scrollable page canvas.
-				if ov.rect.X >= 280 && vr.X >= popoverW+16 {
-					return vr.X - popoverW - 8
-				}
-				return max(float32(8), vr.X+vr.W+8)
-			}),
-			s.Top(func() float32 { _, vr := rectOf(); return max(float32(8), vr.Y) }),
-			s.Width(popoverW),
-			s.Gap(6), s.Padding(8), s.Radius(8),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-			s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.16)}),
-		).
-		Children(func() {
-			ta := ui.TextArea(d.overlayText).
-				Placeholder("Add note…").
-				OnSubmit(d.commitOverlayEdit)
-			ta.Label("Note annotation").
-				Style(s.Width(s.Fill), s.Height(76), s.Padding(6), s.FontSize(12), s.LineHeight(1.35)).
-				OnShortcut(0, ui.KeyEscape, d.cancelOverlayEdit)
-			d.overlayField = ta
-			ui.Row().Style(s.Justify(s.End), s.Gap(6)).Children(func() {
-				ui.Button("Cancel").Style(s.Height(24), s.PaddingX(8), s.FontSize(12)).
-					OnClick(d.cancelOverlayEdit)
-				ui.PrimaryButton("Save").Style(s.Height(24), s.PaddingX(10), s.FontSize(12)).
-					OnClick(d.commitOverlayEdit)
-			})
-		})
 }
 
 func (d *demo) runEdit(err error) {
@@ -466,9 +221,10 @@ func toolMarkupKind(tool pdf.Tool) (pdf.MarkupKind, bool) {
 
 func (d *demo) pickImageToPlace() {
 	ed := d.viewer.Editor()
-	if ed == nil {
+	if ed == nil || d.pickingImage {
 		return
 	}
+	d.pickingImage = true
 	window := d.window
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -476,13 +232,25 @@ func (d *demo) pickImageToPlace() {
 			Filters: []mygo.FileFilter{{Name: "Images", Extensions: []string{"png", "jpg", "jpeg"}}},
 		})
 		if err != nil || len(paths) == 0 {
-			if err != nil {
-				window.Update(func() { d.readErr.Set(err) })
-			}
+			window.Update(func() {
+				d.pickingImage = false
+				if err != nil {
+					d.readErr.Set(err)
+				}
+			})
 			return
 		}
-		data, err := os.ReadFile(paths[0])
+		var data []byte
+		info, statErr := os.Stat(paths[0])
+		if statErr != nil {
+			err = statErr
+		} else if info.Size() <= 0 || info.Size() > maxPickedImageBytes {
+			err = fmt.Errorf("image file size %d exceeds %d MiB limit", info.Size(), maxPickedImageBytes>>20)
+		} else {
+			data, err = os.ReadFile(paths[0])
+		}
 		window.Update(func() {
+			d.pickingImage = false
 			if d.ctx.Err() != nil {
 				return
 			}
@@ -517,7 +285,7 @@ func (d *demo) floatingAnnotBar() {
 					ui.Button("Cancel").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 						OnClick(func() {
 							if ed != nil {
-								ed.SetTool(pdf.ToolSelect)
+								ed.CancelCrop()
 							}
 						})
 				}, func() {
@@ -527,7 +295,7 @@ func (d *demo) floatingAnnotBar() {
 						ui.Button("Cancel").Style(s.Height(controlSize-2), s.PaddingX(8), s.FontSize(12)).
 							OnClick(func() {
 								if ed != nil {
-									ed.SetTool(pdf.ToolSelect)
+									ed.ClearPendingImage()
 								}
 							})
 					}, func() {
@@ -871,400 +639,4 @@ func (d *demo) pagesMenu(menu *ui.Menu) {
 	menu.Separator()
 	menu.Item("Flatten page").Disabled(!canModify).OnClick(func() { d.cancelOverlayEdit(); d.runEdit(ed.FlattenPage(d.ctx, page, pdf.FlattenDisplay)) })
 	menu.Item("Export current page…").OnClick(func() { d.exportPage(page) })
-}
-
-func (d *demo) importAfter(afterPage int) {
-	ed := d.viewer.Editor()
-	if ed == nil {
-		return
-	}
-	window := d.window
-	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent: window, Title: "Import PDF Pages",
-			Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
-		})
-		if err != nil || len(paths) == 0 {
-			if err != nil {
-				window.Update(func() { d.readErr.Set(err) })
-			}
-			return
-		}
-		data, err := os.ReadFile(paths[0])
-		window.Update(func() {
-			if d.ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				d.readErr.Set(err)
-				return
-			}
-			d.runEdit(ed.ImportPages(d.ctx, data, "", nil, afterPage))
-		})
-	}()
-}
-
-func (d *demo) save() {
-	ed := d.viewer.Editor()
-	if ed == nil || d.saving || d.status.Peek().PageCount == 0 {
-		return
-	}
-	if target := d.path.Peek(); target != "" {
-		d.saving = true
-		d.commitSaveToPath(ed, target)
-		return
-	}
-	d.saveAs()
-}
-
-func (d *demo) saveAs() {
-	ed := d.viewer.Editor()
-	if ed == nil || d.saving || d.status.Peek().PageCount == 0 {
-		return
-	}
-	d.saving = true
-	window := d.window
-	defaultPath := d.path.Peek()
-	if defaultPath == "" {
-		defaultPath = d.displayedName.Peek()
-	}
-	if defaultPath == "" {
-		defaultPath = "edited.pdf"
-	}
-	go func() {
-		target, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent: window, Title: "Save PDF", DefaultPath: defaultPath,
-			Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
-		})
-		window.Update(func() {
-			if d.ctx.Err() != nil || err != nil || target == "" {
-				d.saving = false
-				if err != nil {
-					d.readErr.Set(err)
-				}
-				return
-			}
-			d.commitSaveToPath(ed, target)
-		})
-	}()
-}
-
-func (d *demo) commitSaveToPath(ed *pdf.Editor, target string) {
-	saveDocGen := d.status.Peek().DisplayedGeneration
-	openPath := d.path.Peek()
-	hasOpenLease := d.openClosed != nil && openPath != ""
-	window := d.window
-
-	go func() {
-		realTarget, mode, tmp, err := prepareAtomicTempFile(target)
-		if err != nil {
-			window.Update(func() {
-				d.saving = false
-				d.readErr.Set(err)
-			})
-			return
-		}
-		overwritingOpen := hasOpenLease && sameFilePath(realTarget, openPath)
-		window.Update(func() {
-			if d.ctx.Err() != nil || d.status.Peek().DisplayedGeneration != saveDocGen {
-				d.saving = false
-				go cleanupTempFile(tmp)
-				return
-			}
-			var saveReq uint64
-			saveReq = ed.Save(d.ctx, tmp, pdf.SaveOptions{}, func(saveErr error) {
-				if saveErr != nil {
-					d.saving = false
-					d.readErr.Set(saveErr)
-					go cleanupTempFile(tmp)
-					return
-				}
-				go d.finalizeAtomicSave(ed, tmp, realTarget, target, mode, saveDocGen, saveReq, overwritingOpen)
-			})
-			if saveReq == 0 {
-				d.saving = false
-				go cleanupTempFile(tmp)
-			}
-		})
-	}()
-}
-
-func (d *demo) finalizeAtomicSave(
-	ed *pdf.Editor, tmp *os.File, realTarget, displayTarget string,
-	mode fs.FileMode, saveDocGen, saveReq uint64, overwritingOpen bool,
-) {
-	tmpPath := tmp.Name()
-	if err := syncAndCloseTempFile(tmp, mode); err != nil {
-		d.window.Update(func() {
-			d.saving = false
-			d.readErr.Set(err)
-		})
-		return
-	}
-	if overwritingOpen {
-		if err := d.detachOpenFileForReplace(tmpPath, saveDocGen); err != nil {
-			_ = os.Remove(tmpPath)
-			d.window.Update(func() {
-				d.saving = false
-				if d.ctx.Err() == nil {
-					d.readErr.Set(err)
-				}
-			})
-			return
-		}
-	}
-	renameErr := os.Rename(tmpPath, realTarget)
-	if renameErr != nil {
-		_ = os.Remove(tmpPath)
-	}
-	d.window.Update(func() {
-		d.saving = false
-		if renameErr != nil {
-			d.readErr.Set(renameErr)
-			return
-		}
-		d.readErr.Set(nil)
-		if d.status.Peek().DisplayedGeneration == saveDocGen {
-			if !overwritingOpen {
-				ed.MarkSaved(saveReq)
-			}
-			d.path.Set(displayTarget)
-			d.displayedName.Set(filepath.Base(displayTarget))
-		}
-	})
-}
-
-func (d *demo) detachOpenFileForReplace(tmpPath string, saveDocGen uint64) error {
-	data, err := os.ReadFile(tmpPath)
-	if err != nil {
-		return err
-	}
-	detached := make(chan chan struct{}, 1)
-	d.window.Update(func() {
-		var waitClosed chan struct{}
-		if d.ctx.Err() == nil && d.status.Peek().DisplayedGeneration == saveDocGen && d.openClosed != nil {
-			waitClosed = d.openClosed
-			d.openClosed = nil
-			if d.openCancel != nil {
-				d.openCancel()
-				d.openCancel = nil
-			}
-			d.viewer.LoadBytes(d.ctx, data, pdf.RefreshDocument)
-		}
-		detached <- waitClosed
-	})
-	select {
-	case ch := <-detached:
-		if ch != nil {
-			select {
-			case <-ch:
-			case <-d.ctx.Done():
-				return d.ctx.Err()
-			}
-		}
-		return nil
-	case <-d.ctx.Done():
-		return d.ctx.Err()
-	}
-}
-
-func (d *demo) exportPage(page int) {
-	ed := d.viewer.Editor()
-	if ed == nil || d.saving {
-		return
-	}
-	d.saving = true
-	window := d.window
-	openPath := d.path.Peek()
-	go func() {
-		target, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent: window, Title: "Export Page", DefaultPath: fmt.Sprintf("page-%d.pdf", page),
-			Filters: []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}}},
-		})
-		if err != nil || target == "" {
-			window.Update(func() {
-				d.saving = false
-				if err != nil {
-					d.readErr.Set(err)
-				}
-			})
-			return
-		}
-		realTarget, mode, tmp, prepErr := prepareAtomicTempFile(target)
-		if prepErr == nil && openPath != "" && sameFilePath(realTarget, openPath) {
-			cleanupTempFile(tmp)
-			prepErr = errors.New("cannot overwrite the currently open PDF when exporting pages")
-		}
-		if prepErr != nil {
-			window.Update(func() {
-				d.saving = false
-				d.readErr.Set(prepErr)
-			})
-			return
-		}
-		window.Update(func() {
-			if d.ctx.Err() != nil {
-				d.saving = false
-				go cleanupTempFile(tmp)
-				return
-			}
-			req := ed.ExportPages(d.ctx, tmp, []int{page}, pdf.SaveOptions{}, func(expErr error) {
-				if expErr != nil {
-					d.saving = false
-					d.readErr.Set(expErr)
-					go cleanupTempFile(tmp)
-					return
-				}
-				go func() {
-					tmpPath := tmp.Name()
-					err := syncAndCloseTempFile(tmp, mode)
-					if err == nil {
-						if err = os.Rename(tmpPath, realTarget); err != nil {
-							_ = os.Remove(tmpPath)
-						}
-					}
-					window.Update(func() {
-						d.saving = false
-						d.runEdit(err)
-					})
-				}()
-			})
-			if req == 0 {
-				d.saving = false
-				go cleanupTempFile(tmp)
-			}
-		})
-	}()
-}
-
-func prepareAtomicTempFile(target string) (realTarget string, mode fs.FileMode, tmp *os.File, err error) {
-	realTarget = resolveSaveTarget(target)
-	mode = 0o644
-	if info, statErr := os.Stat(realTarget); statErr == nil {
-		mode = info.Mode().Perm()
-	}
-	tmp, err = os.CreateTemp(filepath.Dir(realTarget), ".mygo-pdf-*.tmp")
-	if err != nil {
-		return "", 0, nil, err
-	}
-	return realTarget, mode, tmp, nil
-}
-
-func resolveSaveTarget(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		return filepath.Join(dir, filepath.Base(path))
-	}
-	return filepath.Clean(path)
-}
-
-func sameFilePath(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	ia, errA := os.Stat(a)
-	ib, errB := os.Stat(b)
-	if errA == nil && errB == nil {
-		return os.SameFile(ia, ib)
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
-}
-
-func syncAndCloseTempFile(tmp *os.File, mode fs.FileMode) error {
-	path := tmp.Name()
-	syncErr := tmp.Sync()
-	closeErr := tmp.Close()
-	if syncErr != nil {
-		_ = os.Remove(path)
-		return syncErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(path)
-		return closeErr
-	}
-	_ = os.Chmod(path, mode)
-	return nil
-}
-
-func cleanupTempFile(tmp *os.File) {
-	if tmp == nil {
-		return
-	}
-	path := tmp.Name()
-	_ = tmp.Close()
-	_ = os.Remove(path)
-}
-
-type systemFontCandidate struct {
-	family string
-	path   string
-}
-
-var (
-	cjkFontFamilyOnce sync.Once
-	cjkFontFamilyName string
-)
-
-func systemCJKFontFamily() string {
-	cjkFontFamilyOnce.Do(func() {
-		for _, c := range systemFontCandidates() {
-			if info, err := os.Stat(c.path); err == nil && info.Size() > 0 {
-				cjkFontFamilyName = c.family
-				return
-			}
-		}
-	})
-	return cjkFontFamilyName
-}
-
-func systemFontResolver() func(family, sample string) ([]byte, error) {
-	var once sync.Once
-	var cached []byte
-	return func(family, sample string) ([]byte, error) {
-		if family == "" && !hasNonASCII(sample) {
-			return nil, nil
-		}
-		once.Do(func() {
-			for _, c := range systemFontCandidates() {
-				if data, err := os.ReadFile(c.path); err == nil && len(data) > 0 {
-					cached = data
-					return
-				}
-			}
-		})
-		return cached, nil
-	}
-}
-
-func hasNonASCII(s string) bool {
-	for i := range len(s) {
-		if s[i] >= 0x80 {
-			return true
-		}
-	}
-	return false
-}
-
-func systemFontCandidates() []systemFontCandidate {
-	switch runtime.GOOS {
-	case "darwin":
-		return []systemFontCandidate{
-			{family: "Arial Unicode MS", path: "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"},
-			{family: "Arial Unicode MS", path: "/Library/Fonts/Arial Unicode.ttf"},
-		}
-	case "windows":
-		return []systemFontCandidate{
-			{family: "SimHei", path: `C:\Windows\Fonts\simhei.ttf`},
-			{family: "Arial Unicode MS", path: `C:\Windows\Fonts\arialuni.ttf`},
-		}
-	default:
-		// PDFium FPDFText_LoadFont requires standalone TrueType (.ttf), not .ttc collections.
-		return []systemFontCandidate{
-			{family: "Noto Sans CJK SC", path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf"},
-			{family: "Noto Sans", path: "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"},
-			{family: "DejaVu Sans", path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"},
-		}
-	}
 }

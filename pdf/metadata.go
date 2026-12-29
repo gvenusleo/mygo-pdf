@@ -14,6 +14,7 @@ type geometryKey struct {
 
 type cachedGeometry struct {
 	data  *geometry
+	bands *charBandIndex
 	bytes int
 	err   error
 }

@@ -81,6 +81,9 @@ func (e *Editor) AddAnnotation(ctx context.Context, page int, spec AnnotationSpe
 	if err := e.beginMutation(ctx); err != nil {
 		return "", err
 	}
+	if err := e.requireAnnotate(); err != nil {
+		return "", err
+	}
 	idx, err := e.checkPage(page)
 	if err != nil {
 		return "", err
@@ -143,6 +146,9 @@ func (e *Editor) UpdateAnnotation(ctx context.Context, page int, id AnnotationID
 
 func (e *Editor) updateAnnotationWithKey(ctx context.Context, page int, id AnnotationID, patch AnnotationPatch, coalesceKey string) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireAnnotate(); err != nil {
 		return err
 	}
 	idx, err := e.checkPage(page)
@@ -246,6 +252,9 @@ func (e *Editor) DeleteAnnotation(ctx context.Context, page int, id AnnotationID
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireAnnotate(); err != nil {
+		return err
+	}
 	idx, err := e.checkPage(page)
 	if err != nil {
 		return err
@@ -322,10 +331,13 @@ func (e *Editor) DeleteSelected(ctx context.Context) error {
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireAnnotate(); err != nil {
+		return err
+	}
 	if e.selected == "" {
 		return ErrNotFound
 	}
-	page := e.findCachedAnnotPage(e.selected)
+	page := e.findAnnotPage(e.selected)
 	if page < 0 {
 		return ErrNotFound
 	}
@@ -336,6 +348,9 @@ func (e *Editor) DeleteSelected(ctx context.Context) error {
 // on the same page with a slight offset and selects the new copy.
 func (e *Editor) DuplicateSelected(ctx context.Context) (AnnotationID, error) {
 	if err := e.beginMutation(ctx); err != nil {
+		return "", err
+	}
+	if err := e.requireAnnotate(); err != nil {
 		return "", err
 	}
 	src, ok := e.SelectedAnnotation()
@@ -388,6 +403,9 @@ func duplicatedAnnotSpec(src Annotation, pageSize pageSize) AnnotationSpec {
 // A zero color (A == 0) uses the active tool style or semantic default color.
 func (e *Editor) HighlightSelection(ctx context.Context, kind MarkupKind, color RGBA) (AnnotationID, error) {
 	if err := e.beginMutation(ctx); err != nil {
+		return "", err
+	}
+	if err := e.requireAnnotate(); err != nil {
 		return "", err
 	}
 	if !e.v.hasSelection {

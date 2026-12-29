@@ -65,7 +65,7 @@ func (e *Engine) InsertText(ctx context.Context, doc *Document, pageIndex int, s
 	}
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			err = readErr
 		}
 	}()
@@ -188,7 +188,7 @@ func (e *Engine) InsertImage(ctx context.Context, doc *Document, pageIndex int, 
 	}
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			err = readErr
 		}
 	}()
@@ -313,6 +313,9 @@ func (e *Engine) loadJpegIntoObjLocked(imgObj uintptr, data []byte) bool {
 	fileSources[src.token] = src
 	defer delete(fileSources, src.token)
 	access := fileAccess{length: cLong(len(data)), read: fileReader(), token: src.token}
+	var pin runtime.Pinner
+	pin.Pin(&access)
+	defer pin.Unpin()
 	return e.imageLoadJpegInline(nil, 0, imgObj, &access) != 0 && src.err == nil
 }
 

@@ -3,6 +3,7 @@ package pdfium
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -116,6 +117,9 @@ func (e *Engine) drawProgressive(ctx context.Context, bitmap, page uintptr, x, y
 		return err
 	}
 	pause := renderPause{version: 1, pause: pauseCallback()}
+	var pin runtime.Pinner
+	pin.Pin(&pause)
+	defer pin.Unpin()
 	defer e.renderClose(page)
 	for start := true; ; start = false {
 		if !start {

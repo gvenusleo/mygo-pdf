@@ -27,7 +27,7 @@ func (e *Engine) StashPages(ctx context.Context, doc *Document, pages []int) (id
 	}
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			ids, err = nil, readErr
 		}
 	}()
@@ -119,9 +119,16 @@ func (e *Engine) RestoreStashedPages(ctx context.Context, doc *Document, targets
 
 	e.resetFormEnvLocked(doc)
 	doc.contentAreas = nil
+	if replace {
+		for _, target := range targets {
+			delete(doc.annotAliases, target)
+		}
+	} else {
+		doc.annotAliases = nil
+	}
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			sizes, err = nil, readErr
 		}
 	}()

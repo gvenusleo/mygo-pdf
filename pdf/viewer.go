@@ -38,6 +38,7 @@ type Viewer struct {
 	outlineID          uint64
 	metaID             uint64
 	cancelOutline      context.CancelFunc
+	activeOutline      *outlineJob
 	findState          FindState
 	cancelFind         context.CancelFunc
 	findQuery          string

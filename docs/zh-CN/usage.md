@@ -68,8 +68,8 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 | 控件 | 查看器 API |
 | --- | --- |
 | 页码、缩放、适配和旋转 | `GoToPage`、`SetZoom`、`SetFit`、`SetRotation` |
-| 书签 | `ReadOutline` 在 UI 线程回调 `OutlineResult`。宿主渲染 `Entries`，再把选中的条目传回 `GoToOutline`。 |
-| 元数据 | `ReadMetadata` 异步读取标准 `/Info` 元数据字典（标题、作者、主题、关键词、创建程序、生成程序与日期），并在 UI 线程回调 `DocumentMetadata`。 |
+| 书签 | `ReadOutline` 在 UI 线程回调 `OutlineResult`（返回非零请求 ID 后保证触发回调，切换文档或关闭查看器时返回 `ErrDocumentClosed`）。宿主渲染 `Entries`，再把选中的条目传回 `GoToOutline`。 |
+| 元数据 | `ReadMetadata` 异步读取标准 `/Info` 元数据字典（标题、作者、主题、关键词、创建程序、生成程序与日期），并在 UI 线程回调 `DocumentMetadata`（取消或关闭时返回 `ctx.Err()` 或 `ErrDocumentClosed`）。 |
 | 搜索 | `Find` 跳到下一处或上一处匹配。通过 `State.Find` 读取进度和结果，通过 `ClearFind` 清除高亮。 |
 | 选区与右键菜单 | `CopySelection` 复制当前选中文本。设置 `Options.ContextMenu` 可完全替换或禁用内置的默认只读右键菜单。 |
 | 宿主覆盖层 | 设置 `Options.Overlay` 可在可滚动页面画布上方挂载宿主 UI（空白处自动透传点击），并用 `Viewer.PageRectToOverlay` 响应式换算页面坐标与缩放比例。 |
@@ -85,13 +85,13 @@ func newPreview(ctx context.Context, data []byte) (*mygo.Window, error) {
 
 | 能力 | 编辑器 API |
 | --- | --- |
-| 交互工具与样式 | `SetTool`（`ToolSelect`、`ToolHighlight`、`ToolUnderline`、`ToolStrikeout`、`ToolNote`、`ToolInk`、`ToolLine`、`ToolRect`、`ToolCircle`、`ToolArrow`、`ToolTextBox`、`ToolImage`、`ToolCrop`）、`SetPendingImage`、`ToolStyle`、`SetToolStyle`（非零 `Color.A` 按原值应用）、`SelectAnnotation`、`SelectedAnnotation`、`DuplicateSelected`、`SetHiddenAnnotation`、`EditingText`（AcroForm 文本焦点）、`DeleteSelected`，以及用于宿主自定义文本/便签编辑界面的 `Options.OnEditAnnotation` |
+| 交互工具与样式 | `SetTool`（`ToolSelect`、`ToolHighlight`、`ToolUnderline`、`ToolStrikeout`、`ToolNote`、`ToolInk`、`ToolLine`、`ToolRect`、`ToolCircle`、`ToolArrow`、`ToolTextBox`、`ToolImage`、`ToolCrop`）、`SetPendingImage`、`ClearPendingImage`、`CancelCrop`、`ToolStyle`、`SetToolStyle`（非零 `Color.A` 按原值应用）、`SelectAnnotation`、`SelectedAnnotation`、`DuplicateSelected`、`SetHiddenAnnotation`、`EditingText`（AcroForm 文本焦点）、`DeleteSelected`，以及用于宿主自定义文本/便签编辑界面的 `Options.OnEditAnnotation` |
 | 批注 | `ReadAnnotations`、`HighlightSelection`、`AddAnnotation`、`UpdateAnnotation`、`DeleteAnnotation` |
-| 页面操作 | `RotatePages`、`CropPage`、`ApplyCrop`、`ResetCrop`、`InsertBlankPage`、`DeletePages`、`MovePages`、`ImportPages`、`FlattenPage` |
+| 页面操作 | `RotatePages`、`CropPage`、`ApplyCrop`、`CancelCrop`、`ResetCrop`、`InsertBlankPage`、`DeletePages`、`MovePages`、`ImportPages`、`ImportPagesReaderAt`、`FlattenPage` |
 | 内容插入 | `InsertText`（在后台 worker 线程调用 `Options.FontResolver`，需返回独立的 `.ttf` 字节，不支持 `.ttc` 字体集或 CFF `.otf`）、`InsertImage`（支持 `image.Image` 或 PNG/JPEG 字节，保留透明通道并直通原始 JPEG） |
-| 交互式表单（AcroForm） | 在 `ToolSelect` 下直接点击并输入（支持 `Cmd/Ctrl+A/C/X/V` 与输入法提交），或编程调用 `ReadFormFields`（含 `Index`、`ExportValue`）与 `SetFormField`（支持单选框组 `WidgetIndex` 与多选列表框 `SelectedIndices`） |
+| 交互式表单（AcroForm） | 在 `ToolSelect` 下直接点击并输入（支持 `Cmd/Ctrl+A/C/X/V`、`Backspace`、`Shift+Space`、多行 `Enter` 与输入法提交），或编程调用 `ReadFormFields`（含 `Index`、`ExportValue`）与 `SetFormField`（支持单选框组 `WidgetIndex` 与多选列表框 `SelectedIndices`，传入非 nil 空切片 `[]int{}` 可清空全部选中项） |
 | 撤销、重做与保存 | `Undo`、`Redo`、`Save`、`ExportPages`、`MarkSaved(saveID)` |
 
-通过 `OnChange` 观察 `State.HasSelection` 与 `State.Edit`（`Dirty`、`CanUndo`、`CanRedo`、`CanModify`、`CanAssemble`、`CanAnnotate`、`CanFillForms`、`Dragging`、`Tool`、`Selected`、`SelectedPage`、`HasPendingCrop`、`HasPendingImage`、`Revision`、`Err`）。`Save` 与 `ExportPages` 会按 FIFO 顺序在已排队的编辑之后执行，并将 PDF 字节流写入调用方提供的 `io.Writer`，不会修改原始输入源。只要 `Save`、`ExportPages`、`ReadAnnotations`、`ReadFormFields` 或 `ReadMetadata` 返回非零请求 ID，其回调保证会在 UI 线程执行（若任务取消、切换文档或查看器关闭，则携带错误返回）。若需覆写经 `LoadReaderAt` 打开的本地文件，应先将字节流式写入临时文件，成功后再脱离读取器（例如用 `LoadBytes` 配合 `RefreshDocument` 切换为内存字节）、等待释放通道关闭并原子重命名；对于内存字节文档或另存为新路径，将 `Save` 返回的请求 ID 传入 `MarkSaved(saveID)`，以确保保存期间并发产生的新编辑仍保持未保存状态。
+通过 `OnChange` 观察 `State.HasSelection` 与 `State.Edit`（`Dirty`、`CanUndo`、`CanRedo`、`CanModify`、`CanAssemble`、`CanAnnotate`、`CanFillForms`、`Dragging`、`Tool`、`Selected`、`SelectedPage`、`HasPendingCrop`、`HasPendingImage`、`Revision`、`Err`）。写入方法会在入队前同步校验权限，对受限文档直接返回 `ErrPermission`。`Save` 与 `ExportPages` 会按 FIFO 顺序在已排队的编辑之后执行，并将 PDF 字节流写入调用方提供的 `io.Writer`，不会修改原始输入源。只要 `Save`、`ExportPages`、`ReadAnnotations`、`ReadFormFields`、`ReadMetadata` 或 `ReadOutline` 返回非零请求 ID，其回调保证会在 UI 线程执行（若任务取消、切换文档或查看器关闭，则携带 `ctx.Err()` 或 `ErrDocumentClosed` 等错误返回）。若需覆写经 `LoadReaderAt` 打开的本地文件，应先将字节流式写入临时文件：POSIX 平台可直接原子重命名覆盖目标并保持原文件句柄，同时调用 `MarkSaved(saveID)` 以保留撤销历史；Windows 平台需先脱离读取器（例如用 `LoadBytes` 配合 `RefreshDocument` 切换为内存字节）、等待释放通道关闭后再原子重命名。将 `Save` 返回的请求 ID 传入 `MarkSaved(saveID)` 可确保保存期间并发产生的新编辑仍保持未保存状态。
 
 [独立示例](../../examples/viewer)展示了带文件选择、工具栏、编辑工具栏、书签、搜索、原子保存和密码提示的完整宿主。

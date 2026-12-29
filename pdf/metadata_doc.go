@@ -70,7 +70,7 @@ func (v *Viewer) readDocumentMetadata(e *engine, doc *document, job *metaJob) {
 		return
 	}
 	if doc == nil || doc.ID != job.document {
-		job.finish(DocumentMetadata{}, ErrNotEditable)
+		job.finish(DocumentMetadata{}, ErrDocumentClosed)
 		return
 	}
 	raw, err := e.ReadMetadata(job.ctx, doc)

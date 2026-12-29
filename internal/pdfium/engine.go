@@ -111,8 +111,6 @@ type Engine struct {
 	annotGetLine       func(uintptr, *pdfPoint, *pdfPoint) int32
 	annotObjSupported  func(int32) int32
 	annotAppendObj     func(uintptr, uintptr) int32
-	annotObjCount      func(uintptr) int32
-	annotRemoveObj     func(uintptr, int32) int32
 	createPath         func(float32, float32) uintptr
 	createRectObj      func(float32, float32, float32, float32) uintptr
 	pathMoveTo         func(uintptr, float32, float32) int32
@@ -207,6 +205,7 @@ func LoadEngine(path string) (*Engine, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("%w: expected an absolute path", ErrLibrary)
 	}
+	path = filepath.Clean(path)
 	mu.Lock()
 	defer mu.Unlock()
 	if e := engines[path]; e != nil {
@@ -303,8 +302,6 @@ func (e *Engine) optionalSymbols() []binding {
 		{"FPDFAnnot_GetLine", &e.annotGetLine},
 		{"FPDFAnnot_IsObjectSupportedSubtype", &e.annotObjSupported},
 		{"FPDFAnnot_AppendObject", &e.annotAppendObj},
-		{"FPDFAnnot_GetObjectCount", &e.annotObjCount},
-		{"FPDFAnnot_RemoveObject", &e.annotRemoveObj},
 		{"FPDFPageObj_CreateNewPath", &e.createPath},
 		{"FPDFPageObj_CreateNewRect", &e.createRectObj},
 		{"FPDFPath_MoveTo", &e.pathMoveTo},

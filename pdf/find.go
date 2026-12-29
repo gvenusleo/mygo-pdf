@@ -39,6 +39,9 @@ type findJob struct {
 // starts after or before its current match. An empty query clears the result.
 // It returns zero for an empty query or an unavailable document or viewer.
 func (v *Viewer) Find(ctx context.Context, query string, direction FindDirection) uint64 {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if v.closed || v.cancelLoad != nil || v.document == 0 || ctx.Err() != nil {
 		return 0
 	}

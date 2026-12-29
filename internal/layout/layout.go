@@ -31,6 +31,9 @@ func NewGeometry(sizes []render.PageSize) Geometry {
 }
 
 func NewIncrementalGeometry(count int, estimate render.PageSize) Geometry {
+	if count <= 0 {
+		return Geometry{}
+	}
 	index := newSizeIndex(count, estimate)
 	return Geometry{sizes: index.sizes, lazy: index}
 }

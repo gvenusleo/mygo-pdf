@@ -96,27 +96,40 @@ func (v *Viewer) trimTiles() {
 	budget := v.tileBudget()
 	// Bound total entries so zero-byte solid tiles cannot grow the map without limit.
 	maxEntries := max(256, budget/(tileSide*tileSide*4)*4)
-	for v.tileBytes > budget || len(v.tiles) > maxEntries {
-		var evict rasterKey
-		bestDistance := -1
-		for key, entry := range v.tiles {
-			if entry.frame == nil || slices.Contains(v.tileKeys, key) {
-				continue
-			}
-			distance := v.tileDistance(key)
-			if bestDistance <= 0 && distance == 0 && v.tilePreviewNeeded(key) {
-				// Spend the budget on the only image covering a visible area last.
-				distance = -1
-			}
-			if evict.Tile.Empty() || distance > bestDistance {
-				bestDistance, evict = distance, key
-			}
+	if v.tileBytes <= budget && len(v.tiles) <= maxEntries {
+		return
+	}
+	visible := make(map[rasterKey]struct{}, len(v.tileKeys))
+	for _, key := range v.tileKeys {
+		visible[key] = struct{}{}
+	}
+	type evictCandidate struct {
+		key      rasterKey
+		distance int
+	}
+	candidates := make([]evictCandidate, 0, len(v.tiles))
+	for key, entry := range v.tiles {
+		if entry.frame == nil {
+			continue
 		}
-		if evict.Tile.Empty() {
-			// visibleTiles bounds the total size of the visible keys.
+		if _, ok := visible[key]; ok {
+			continue
+		}
+		distance := v.tileDistance(key)
+		if distance == 0 && v.tilePreviewNeeded(key) {
+			// Spend the budget on the only image covering a visible area last.
+			distance = -1
+		}
+		candidates = append(candidates, evictCandidate{key: key, distance: distance})
+	}
+	slices.SortFunc(candidates, func(a, b evictCandidate) int {
+		return cmp.Compare(b.distance, a.distance)
+	})
+	for _, c := range candidates {
+		if v.tileBytes <= budget && len(v.tiles) <= maxEntries {
 			return
 		}
-		v.removeTile(evict)
+		v.removeTile(c.key)
 	}
 }
 

@@ -26,6 +26,9 @@ type sizeIndex struct {
 }
 
 func newSizeIndex(count int, estimate render.PageSize) *sizeIndex {
+	if count <= 0 {
+		return &sizeIndex{estimate: estimate}
+	}
 	leaves := 1 << bits.Len(uint(count-1))
 	return &sizeIndex{estimate: estimate, sizes: make([]render.PageSize, count),
 		nodes: make([]sizeTotals, 2*leaves), leaves: leaves}

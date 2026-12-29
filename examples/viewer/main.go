@@ -59,6 +59,8 @@ type demo struct {
 	overlayText    *ui.Signal[string]
 	overlayField   *ui.TextAreaElement
 	saving         bool
+	pickingImage   bool
+	importing      bool
 }
 
 func newDemo() *demo {
