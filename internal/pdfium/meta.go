@@ -35,7 +35,7 @@ func (e *Engine) ReadMetadata(ctx context.Context, doc *Document) (meta Document
 	}
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			meta, err = DocumentMetadata{}, readErr
 		}
 	}()

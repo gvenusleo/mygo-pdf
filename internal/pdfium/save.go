@@ -94,10 +94,10 @@ func (e *Engine) Save(ctx context.Context, doc *Document, w io.Writer, opts Save
 			err = readErr
 		}
 	}()
-	return e.saveHandle(ctx, doc.handle, w, opts)
+	return e.saveHandle(ctx, doc, doc.handle, w, opts)
 }
 
-func (e *Engine) saveHandle(ctx context.Context, handle uintptr, w io.Writer, opts SaveOptions) error {
+func (e *Engine) saveHandle(ctx context.Context, doc *Document, handle uintptr, w io.Writer, opts SaveOptions) error {
 	target := &writeTarget{w: w, ctx: ctx}
 	activeWrite = target
 	defer func() { activeWrite = nil }()
@@ -119,6 +119,9 @@ func (e *Engine) saveHandle(ctx context.Context, handle uintptr, w io.Writer, op
 	}
 	if target.err != nil {
 		return target.err
+	}
+	if doc != nil && doc.source != nil && doc.source.err != nil {
+		return doc.source.err
 	}
 	if err := ctx.Err(); err != nil {
 		return err

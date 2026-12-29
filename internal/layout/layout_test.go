@@ -38,3 +38,10 @@ func TestIncrementalGeometryMatchesEager(t *testing.T) {
 		}
 	}
 }
+
+func TestIncrementalGeometryZeroCount(t *testing.T) {
+	g := NewIncrementalGeometry(0, render.PageSize{Width: 100, Height: 200})
+	if g.Count() != 0 || g.Incremental() || g.Measured() != 0 {
+		t.Fatalf("unexpected zero incremental geometry: count=%d inc=%v measured=%d", g.Count(), g.Incremental(), g.Measured())
+	}
+}

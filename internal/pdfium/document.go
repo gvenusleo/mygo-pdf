@@ -44,6 +44,11 @@ type Document struct {
 	cachedPage      uintptr
 	cachedPageIndex int
 	cachedPageInUse bool
+	formPage        uintptr
+	formPageIndex   int
+	formPageInUse   bool
+	annotAliases    map[int]map[string]int
+	nextAnnotAlias  uint64
 	stashDoc        uintptr
 	stashIDs        []uint64
 	nextStash       uint64
@@ -96,6 +101,9 @@ func (e *Engine) OpenReader(ctx context.Context, id uint64, reader io.ReaderAt, 
 		source.token = fileToken
 		fileSources[fileToken] = source
 		access := fileAccess{length: cLong(size), read: fileReader(), token: fileToken}
+		var pin runtime.Pinner
+		pin.Pin(&access)
+		defer pin.Unpin()
 		return e.loadCustom(&access, pass)
 	})
 }
@@ -268,8 +276,12 @@ func (e *Engine) flushCachedPage(doc *Document) {
 	}
 	// Blur any focused form field before closing or mutating pages to avoid dangling form state.
 	if doc.formHandle != 0 && e.formKillFocus != nil {
+		page, pageIdx := doc.cachedPage, doc.cachedPageIndex
+		if doc.formPage != 0 {
+			page, pageIdx = doc.formPage, doc.formPageIndex
+		}
 		if activeFormDoc == nil {
-			e.beginFormCall(doc, doc.cachedPage, doc.cachedPageIndex)
+			e.beginFormCall(doc, page, pageIdx)
 			e.formKillFocus(doc.formHandle)
 			e.endFormCall()
 		} else {
@@ -278,6 +290,10 @@ func (e *Engine) flushCachedPage(doc *Document) {
 	}
 	doc.formTextFocused = false
 	doc.formCursor = 0
+	if doc.formPage != 0 && !doc.formPageInUse {
+		e.closeFormPage(doc, doc.formPage, doc.formPageIndex)
+		doc.formPage = 0
+	}
 	if doc.cachedPage != 0 && !doc.cachedPageInUse {
 		e.closeFormPage(doc, doc.cachedPage, doc.cachedPageIndex)
 		doc.cachedPage = 0
@@ -297,10 +313,92 @@ func (e *Engine) closeFormPage(doc *Document, page uintptr, pageIdx int) {
 	e.closePage(page)
 }
 
-// acquirePage returns a PDFium page handle, reusing the document's single-page
-// cache when idle so consecutive tiles and geometry reads on the same page skip
-// repeated FPDF_LoadPage parsing. Caller must hold mu and invoke release under mu.
+func (e *Engine) afterLoadFormPage(doc *Document, page uintptr, index int) {
+	if doc != nil && doc.formHandle != 0 && e.formAfterLoadPage != nil {
+		if activeFormDoc == nil {
+			e.beginFormCall(doc, page, index)
+			e.formAfterLoadPage(page, doc.formHandle)
+			e.endFormCall()
+		} else {
+			e.formAfterLoadPage(page, doc.formHandle)
+		}
+	}
+}
+
+// acquireFormPage returns a dedicated pinned page handle for interactive AcroForm
+// events so rendering or indexing other pages never evicts or blurs the active form.
+// Caller must hold mu and invoke release under mu.
+func (e *Engine) acquireFormPage(doc *Document, index int) (uintptr, func(keep bool)) {
+	if doc.formPage != 0 && doc.formPageIndex == index {
+		if !doc.formPageInUse {
+			doc.formPageInUse = true
+			return doc.formPage, func(keep bool) {
+				doc.formPageInUse = false
+				if !keep && doc.formPage != 0 {
+					e.closeFormPage(doc, doc.formPage, doc.formPageIndex)
+					doc.formPage = 0
+				}
+			}
+		}
+	}
+	if doc.formPage != 0 && !doc.formPageInUse {
+		if doc.formHandle != 0 && e.formKillFocus != nil {
+			e.beginFormCall(doc, doc.formPage, doc.formPageIndex)
+			e.formKillFocus(doc.formHandle)
+			e.endFormCall()
+		}
+		doc.formTextFocused = false
+		doc.formCursor = 0
+		e.closeFormPage(doc, doc.formPage, doc.formPageIndex)
+		doc.formPage = 0
+	}
+	// Adopt the idle cached page if it already matches index so we skip FPDF_LoadPage.
+	if !doc.cachedPageInUse && doc.cachedPage != 0 && doc.cachedPageIndex == index {
+		page := doc.cachedPage
+		doc.cachedPage = 0
+		doc.formPage = page
+		doc.formPageIndex = index
+		doc.formPageInUse = true
+		return page, func(keep bool) {
+			doc.formPageInUse = false
+			if !keep && doc.formPage == page {
+				e.closeFormPage(doc, doc.formPage, doc.formPageIndex)
+				doc.formPage = 0
+			}
+		}
+	}
+	page := e.loadPage(doc.handle, int32(index))
+	if page == 0 {
+		return 0, nil
+	}
+	e.afterLoadFormPage(doc, page, index)
+	if !doc.formPageInUse {
+		doc.formPage = page
+		doc.formPageIndex = index
+		doc.formPageInUse = true
+		return page, func(keep bool) {
+			doc.formPageInUse = false
+			if !keep && doc.formPage == page {
+				e.closeFormPage(doc, doc.formPage, doc.formPageIndex)
+				doc.formPage = 0
+			}
+		}
+	}
+	return page, func(bool) { e.closeFormPage(doc, page, index) }
+}
+
+// acquirePage returns a PDFium page handle, reusing either the pinned form page
+// (when matching index) or the document's single-page cache when idle so
+// consecutive tiles and geometry reads skip repeated FPDF_LoadPage parsing
+// without disturbing an active AcroForm session on another page.
+// Caller must hold mu and invoke release under mu.
 func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)) {
+	if !doc.formPageInUse && doc.formPage != 0 && doc.formPageIndex == index {
+		doc.formPageInUse = true
+		return doc.formPage, func(bool) {
+			doc.formPageInUse = false
+		}
+	}
 	if !doc.cachedPageInUse && doc.cachedPage != 0 && doc.cachedPageIndex == index {
 		doc.cachedPageInUse = true
 		return doc.cachedPage, func(keep bool) {
@@ -319,9 +417,7 @@ func (e *Engine) acquirePage(doc *Document, index int) (uintptr, func(keep bool)
 	if page == 0 {
 		return 0, nil
 	}
-	if doc.formHandle != 0 && e.formAfterLoadPage != nil {
-		e.formAfterLoadPage(page, doc.formHandle)
-	}
+	e.afterLoadFormPage(doc, page, index)
 	if !doc.cachedPageInUse {
 		doc.cachedPage = page
 		doc.cachedPageIndex = index
@@ -373,7 +469,13 @@ func (e *Engine) drawPage(ctx context.Context, doc *Document, page uintptr, key 
 		e.renderBitmap(bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
 	}
 	if doc != nil && doc.formHandle != 0 && e.fflDraw != nil && e.pageHasWidgetsCached(doc, page, key.Page) {
-		e.fflDraw(doc.formHandle, bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
+		if activeFormDoc == nil {
+			e.beginFormCall(doc, page, key.Page)
+			e.fflDraw(doc.formHandle, bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
+			e.endFormCall()
+		} else {
+			e.fflDraw(doc.formHandle, bitmap, page, x, y, fullWidth, fullHeight, int32(key.Rotation), annotations|reverseByteOrder)
+		}
 	}
 	return img, nil
 }

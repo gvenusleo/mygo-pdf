@@ -231,9 +231,10 @@ func (v *Viewer) onPagePointer(doc uint64, page int, ev ui.PointerEvent) {
 		}
 		v.hasSelection = false
 		point := rotatedPoint(pdfium.Point{X: ev.X / bounds.W, Y: ev.Y / bounds.H}, -v.rotation)
-		index := characterAt(data, point.X, point.Y, false)
+		bands := v.charBandsForPage(page)
+		index := characterAtIndexed(data, bands, point.X, point.Y, false)
 		if index < 0 && v.editor != nil && isMarkupTool(v.editor.tool) {
-			index = characterNear(data, point.X, point.Y, 0.025)
+			index = characterNearIndexed(data, bands, point.X, point.Y, 0.025)
 		}
 		v.pointer = pointerDrag{down: true, x: ev.X, y: ev.Y, start: textPoint{Page: page, Index: index}, link: linkAt(data, point.X, point.Y)}
 		v.redraw()
@@ -287,7 +288,7 @@ func (v *Viewer) updatePageCursor(doc uint64, page int, cursor *ui.Signal[s.Curs
 	switch {
 	case linkAt(data, point.X, point.Y) >= 0:
 		cursor.Set(s.CursorPointer)
-	case characterAt(data, point.X, point.Y, false) >= 0:
+	case characterAtIndexed(data, v.charBandsForPage(page), point.X, point.Y, false) >= 0:
 		cursor.Set(s.CursorText)
 	default:
 		cursor.Set(0)
@@ -311,7 +312,7 @@ func (v *Viewer) extendSelection(xPos, yPos float32, bounds ui.Rect) {
 	}
 	r := v.layout.page(page)
 	point := rotatedPoint(pdfium.Point{X: (x - r.X) / r.W, Y: (y - r.Y) / r.H}, -v.rotation)
-	if index := characterAt(data, point.X, point.Y, true); index >= 0 {
+	if index := characterAtIndexed(data, v.charBandsForPage(page), point.X, point.Y, true); index >= 0 {
 		first, last := drag.start, textPoint{Page: page, Index: index}
 		if first.Page > last.Page || first.Page == last.Page && first.Index > last.Index {
 			first, last = last, first
@@ -406,36 +407,189 @@ func isMarkupTool(t Tool) bool {
 	return t == ToolHighlight || t == ToolUnderline || t == ToolStrikeout
 }
 
-func characterNear(data *geometry, x, y, maxDist float32) int {
-	index, limit := -1, maxDist*maxDist
-	for i, box := range data.Chars {
+const (
+	charBandCount     = 32
+	charBandThreshold = 128
+)
+
+// charBandIndex partitions normalized character boxes into horizontal strips so
+// passive pointer hover and selection drags inspect ~1/32 of a dense page.
+type charBandIndex struct {
+	bands [charBandCount][]int32
+}
+
+func charBandOf(y float32) int {
+	b := int(y * charBandCount)
+	return max(0, min(charBandCount-1, b))
+}
+
+func buildCharBands(chars []pdfium.Rect) *charBandIndex {
+	if len(chars) < charBandThreshold {
+		return nil
+	}
+	idx := &charBandIndex{}
+	for i, box := range chars {
 		if box.W == 0 || box.H == 0 {
 			continue
 		}
-		dx := max(box.X-x, x-box.X-box.W, 0)
-		dy := max(box.Y-y, y-box.Y-box.H, 0)
-		if d := dx*dx + dy*dy; d <= limit {
-			index, limit = i, d
+		b0 := charBandOf(box.Y)
+		b1 := charBandOf(box.Y + box.H)
+		for b := b0; b <= b1; b++ {
+			idx.bands[b] = append(idx.bands[b], int32(i))
+		}
+	}
+	return idx
+}
+
+func (v *Viewer) charBandsForPage(page int) *charBandIndex {
+	entry, ok := v.metadata[page]
+	if !ok || entry.data == nil || len(entry.data.Chars) < charBandThreshold {
+		return nil
+	}
+	if entry.bands == nil {
+		entry.bands = buildCharBands(entry.data.Chars)
+		v.metadata[page] = entry
+	}
+	return entry.bands
+}
+
+func bandMinDistY(band int, y float32) float32 {
+	low := float32(band) / charBandCount
+	high := float32(band+1) / charBandCount
+	if y < low {
+		return low - y
+	}
+	if y > high {
+		return y - high
+	}
+	return 0
+}
+
+func characterNear(data *geometry, x, y, maxDist float32) int {
+	return characterNearIndexed(data, nil, x, y, maxDist)
+}
+
+func characterNearIndexed(data *geometry, bands *charBandIndex, x, y, maxDist float32) int {
+	if bands == nil {
+		index, limit := -1, maxDist*maxDist
+		for i, box := range data.Chars {
+			if box.W == 0 || box.H == 0 {
+				continue
+			}
+			dx := max(box.X-x, x-box.X-box.W, 0)
+			dy := max(box.Y-y, y-box.Y-box.H, 0)
+			if d := dx*dx + dy*dy; d <= limit {
+				index, limit = i, d
+			}
+		}
+		return index
+	}
+	limit := maxDist * maxDist
+	index := -1
+	best := limit
+	found := false
+	center := charBandOf(y)
+	checkBand := func(b int) {
+		for _, ci := range bands.bands[b] {
+			i := int(ci)
+			box := data.Chars[i]
+			dx := max(box.X-x, x-box.X-box.W, 0)
+			dy := max(box.Y-y, y-box.Y-box.H, 0)
+			d := dx*dx + dy*dy
+			if d <= limit && (!found || d < best || (d == best && i > index)) {
+				index, best, found = i, d, true
+			}
+		}
+	}
+	checkBand(center)
+	for delta := 1; center-delta >= 0 || center+delta < charBandCount; delta++ {
+		if b := center - delta; b >= 0 {
+			dy := bandMinDistY(b, y)
+			if dy*dy <= best {
+				checkBand(b)
+			}
+		}
+		if b := center + delta; b < charBandCount {
+			dy := bandMinDistY(b, y)
+			if dy*dy <= best {
+				checkBand(b)
+			}
 		}
 	}
 	return index
 }
 
 func characterAt(data *geometry, x, y float32, nearest bool) int {
-	index, distance := -1, float32(math.MaxFloat32)
-	for i, box := range data.Chars {
-		if box.W == 0 || box.H == 0 {
-			continue
+	return characterAtIndexed(data, nil, x, y, nearest)
+}
+
+func characterAtIndexed(data *geometry, bands *charBandIndex, x, y float32, nearest bool) int {
+	if bands == nil {
+		index, distance := -1, float32(math.MaxFloat32)
+		for i, box := range data.Chars {
+			if box.W == 0 || box.H == 0 {
+				continue
+			}
+			if box.Contains(x, y) {
+				return i
+			}
+			if nearest {
+				dx := max(box.X-x, x-box.X-box.W, 0)
+				dy := max(box.Y-y, y-box.Y-box.H, 0)
+				if d := dx*dx + dy*dy; d < distance {
+					index, distance = i, d
+				}
+			}
 		}
-		if box.Contains(x, y) {
+		return index
+	}
+	center := charBandOf(y)
+	for _, ci := range bands.bands[center] {
+		i := int(ci)
+		if data.Chars[i].Contains(x, y) {
 			return i
 		}
-		if nearest {
+	}
+	if !nearest {
+		return -1
+	}
+	index, distance := -1, float32(math.MaxFloat32)
+	checkBand := func(b int) {
+		for _, ci := range bands.bands[b] {
+			i := int(ci)
+			box := data.Chars[i]
 			dx := max(box.X-x, x-box.X-box.W, 0)
 			dy := max(box.Y-y, y-box.Y-box.H, 0)
-			if d := dx*dx + dy*dy; d < distance {
+			d := dx*dx + dy*dy
+			if d < distance || (d == distance && (index < 0 || i < index)) {
 				index, distance = i, d
 			}
+		}
+	}
+	checkBand(center)
+	for delta := 1; center-delta >= 0 || center+delta < charBandCount; delta++ {
+		upDone := center-delta < 0
+		downDone := center+delta >= charBandCount
+		if !upDone {
+			b := center - delta
+			dy := bandMinDistY(b, y)
+			if dy*dy <= distance {
+				checkBand(b)
+			} else {
+				upDone = true
+			}
+		}
+		if !downDone {
+			b := center + delta
+			dy := bandMinDistY(b, y)
+			if dy*dy <= distance {
+				checkBand(b)
+			} else {
+				downDone = true
+			}
+		}
+		if upDone && downDone {
+			break
 		}
 	}
 	return index

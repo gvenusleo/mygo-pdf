@@ -144,6 +144,9 @@ func (e *Editor) SetFormField(ctx context.Context, page int, name string, value 
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireFillForms(); err != nil {
+		return err
+	}
 	idx, err := e.checkPage(page)
 	if err != nil {
 		return err
@@ -159,16 +162,10 @@ func (e *Editor) SetFormField(ctx context.Context, page int, name string, value 
 }
 
 func runSetFormField(ctx context.Context, eng *engine, doc *document, idx int, name string, val pdfium.FormFieldValue) (editOutcome, historyOp, error) {
-	stashIDs, err := eng.StashPages(ctx, doc, []int{idx})
+	before, err := eng.ListFormFields(ctx, doc, idx)
 	if err != nil {
 		return editOutcome{}, historyOp{}, err
 	}
-	keepStash := false
-	defer func() {
-		if !keepStash {
-			eng.DropStashedPages(doc, stashIDs)
-		}
-	}()
 	if err := eng.SetFormField(ctx, doc, idx, name, val); err != nil {
 		return editOutcome{}, historyOp{}, err
 	}
@@ -176,18 +173,19 @@ func runSetFormField(ctx context.Context, eng *engine, doc *document, idx int, n
 	if err != nil {
 		return editOutcome{}, historyOp{}, err
 	}
-	keepStash = true
+	if formFieldsEqual(before, after) {
+		return editOutcome{noOp: true}, historyOp{}, nil
+	}
 	op := historyOp{
-		stashIDs: stashIDs,
 		undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
-			if _, err := eng.RestoreStashedPages(ctx, doc, []int{idx}, stashIDs, true); err != nil {
+			if err := eng.RestoreFormFields(ctx, doc, idx, before); err != nil {
 				return editOutcome{}, err
 			}
 			restored, err := eng.ListFormFields(ctx, doc, idx)
 			return formOutcome(idx, restored), err
 		},
 		redo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
-			if err := eng.SetFormField(ctx, doc, idx, name, val); err != nil {
+			if err := eng.RestoreFormFields(ctx, doc, idx, after); err != nil {
 				return editOutcome{}, err
 			}
 			reapplied, err := eng.ListFormFields(ctx, doc, idx)
@@ -195,6 +193,20 @@ func runSetFormField(ctx context.Context, eng *engine, doc *document, idx int, n
 		},
 	}
 	return formOutcome(idx, after), op, nil
+}
+
+func formFieldsEqual(a, b []pdfium.FormField) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Index != b[i].Index || a[i].Name != b[i].Name || a[i].Type != b[i].Type ||
+			a[i].Value != b[i].Value || a[i].Checked != b[i].Checked ||
+			!slices.Equal(a[i].Selected, b[i].Selected) {
+			return false
+		}
+	}
+	return true
 }
 
 func formOutcome(page int, raw []pdfium.FormField) editOutcome {
@@ -218,57 +230,66 @@ func (e *Editor) hitFormField(page int, pt PagePoint) (FormField, bool) {
 	return FormField{}, false
 }
 
-// ensureFormPreStash captures a lossless pre-edit snapshot of page on the worker
-// before interactive form input mutates it.
-func (e *Editor) ensureFormPreStash(ctx context.Context, eng *engine, doc *document, page int) {
-	if e.formStashID != 0 && e.formStashPage == page {
+// ensureFormPreSnapshot captures a pre-edit snapshot of the page's AcroForm
+// values on the worker before interactive form input mutates them.
+func (e *Editor) ensureFormPreSnapshot(ctx context.Context, eng *engine, doc *document, page int) {
+	if e.formPrePage == page && len(e.formPreFields) > 0 {
 		return
 	}
-	if e.formStashDirty {
+	if e.formPreDirty {
 		e.flushPendingFormHistory(ctx, eng, doc)
-	} else if e.formStashID != 0 {
-		eng.DropStashedPages(doc, []uint64{e.formStashID})
-		e.formStashID = 0
+	} else {
+		e.formPreFields = nil
+		e.formPrePage = -1
 	}
-	if ids, err := eng.StashPages(ctx, doc, []int{page}); err == nil && len(ids) == 1 {
-		e.formStashPage = page
-		e.formStashID = ids[0]
-		e.formStashDirty = false
+	if fields, err := eng.ListFormFields(ctx, doc, page); err == nil && len(fields) > 0 {
+		e.formPrePage = page
+		e.formPreFields = fields
+		e.formPreDirty = false
 	}
 }
 
-// flushPendingFormHistory commits any uncommitted interactive form edits into the
-// unified worker undo/redo stack using pre-edit and post-edit stashed page snapshots.
+// flushPendingFormHistory commits any uncommitted interactive form edits into
+// the unified worker undo/redo stack using pre-edit and post-edit field snapshots.
 func (e *Editor) flushPendingFormHistory(ctx context.Context, eng *engine, doc *document) {
-	if !e.formStashDirty || e.formStashID == 0 || e.formStashPage < 0 {
-		if e.formStashID != 0 && !e.formStashDirty {
-			eng.DropStashedPages(doc, []uint64{e.formStashID})
-			e.formStashID, e.formStashPage = 0, -1
+	if !e.formPreDirty || len(e.formPreFields) == 0 || e.formPrePage < 0 {
+		if !e.formPreDirty {
+			e.formPreFields = nil
+			e.formPrePage = -1
 		}
 		return
 	}
-	page, preID := e.formStashPage, e.formStashID
-	e.formStashID, e.formStashPage, e.formStashDirty = 0, -1, false
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	page, preFields := e.formPrePage, e.formPreFields
 
 	// Commit active text value inside PDFium before capturing the post-edit snapshot.
 	_ = eng.FormKillFocus(ctx, doc)
-	postIDs, err := eng.StashPages(ctx, doc, []int{page})
-	if err != nil || len(postIDs) != 1 {
-		eng.DropStashedPages(doc, []uint64{preID})
+	postFields, err := eng.ListFormFields(ctx, doc, page)
+	if err != nil {
+		// Preserve preFields and dirty flag on context cancellation so a transient
+		// caller timeout never drops Dirty/CanUndo state.
+		if ctx.Err() != nil {
+			return
+		}
+		e.formPreFields, e.formPrePage, e.formPreDirty = nil, -1, false
 		return
 	}
-	postID := postIDs[0]
+	e.formPreFields, e.formPrePage, e.formPreDirty = nil, -1, false
+	if formFieldsEqual(preFields, postFields) {
+		return
+	}
 	op := historyOp{
-		stashIDs: []uint64{preID, postID},
 		undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
-			if _, err := eng.RestoreStashedPages(ctx, doc, []int{page}, []uint64{preID}, true); err != nil {
+			if err := eng.RestoreFormFields(ctx, doc, page, preFields); err != nil {
 				return editOutcome{}, err
 			}
 			fields, err := eng.ListFormFields(ctx, doc, page)
 			return formOutcome(page, fields), err
 		},
 		redo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
-			if _, err := eng.RestoreStashedPages(ctx, doc, []int{page}, []uint64{postID}, true); err != nil {
+			if err := eng.RestoreFormFields(ctx, doc, page, postFields); err != nil {
 				return editOutcome{}, err
 			}
 			fields, err := eng.ListFormFields(ctx, doc, page)
@@ -279,7 +300,7 @@ func (e *Editor) flushPendingFormHistory(ctx context.Context, eng *engine, doc *
 	eng.DropStashedPages(doc, dropped)
 }
 
-func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.Modifiers) {
+func (e *Editor) dispatchFormPointer(page, prevFormPage int, kind int, pt PagePoint, mods ui.Modifiers) {
 	if e.v.document == 0 || e.v.docContext == nil {
 		return
 	}
@@ -294,8 +315,15 @@ func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.M
 				return
 			}
 			e.ensureWorkerHistory(docID)
+			var prevFields []FormField
+			switchedPage := kind == 1 && prevFormPage >= 0 && prevFormPage != page
 			if kind == 1 && doc.CanFillForms() {
-				e.ensureFormPreStash(docCtx, eng, doc, page)
+				e.ensureFormPreSnapshot(docCtx, eng, doc, page)
+			}
+			if switchedPage {
+				if raw, fErr := eng.ListFormFields(docCtx, doc, prevFormPage); fErr == nil {
+					prevFields = convertFormFields(raw)
+				}
 			}
 			res, err := eng.FormPointerEvent(docCtx, doc, page, kind, pdfPt, fwlMods)
 			if err != nil {
@@ -311,7 +339,7 @@ func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.M
 				return
 			}
 			if res.Changed {
-				e.formStashDirty = true
+				e.formPreDirty = true
 				if !res.TextFocused {
 					e.flushPendingFormHistory(docCtx, eng, doc)
 				}
@@ -323,7 +351,7 @@ func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.M
 				}
 			}
 			snap := e.workerHistory.snapshot()
-			if e.formStashDirty {
+			if e.formPreDirty {
 				snap.dirty, snap.canUndo = true, true
 			}
 			e.v.deliver(docCtx, func() bool {
@@ -337,6 +365,17 @@ func (e *Editor) dispatchFormPointer(page int, kind int, pt PagePoint, mods ui.M
 					}
 				}
 				e.histSnap = snap
+				if switchedPage {
+					e.v.invalidatePages([]int{prevFormPage})
+					prevRev := e.v.pageRevision(prevFormPage)
+					if prevFields != nil {
+						e.formFields[prevFormPage] = prevFields
+						e.formReq[prevFormPage] = prevRev
+					}
+					if _, hadAnnot := e.annotReq[prevFormPage]; hadAnnot {
+						e.annotReq[prevFormPage] = prevRev
+					}
+				}
 				if res.Changed {
 					e.revision++
 					e.v.invalidatePages([]int{page})
@@ -374,8 +413,13 @@ func (e *Editor) dispatchFormKey(ev ui.KeyEvent) bool {
 	}
 	fwlMods := toPDFiumMods(ev.Mods)
 	var ch rune
-	if ev.Key == ui.KeySpace && ev.Mods == 0 {
+	switch {
+	case ev.Key == ui.KeySpace && ev.Mods&^ui.Shift == 0:
 		ch = ' '
+	case ev.Key == ui.KeyEnter && ev.Mods == 0:
+		ch = '\r'
+	case ev.Key == ui.KeyBackspace && ev.Mods&^ui.Shift == 0:
+		ch = '\b'
 	}
 	e.dispatchFormInput(e.formFocusedPage, func(ctx context.Context, eng *engine, doc *document, page int) (pdfium.FormEventResult, error) {
 		return eng.FormKeyEvent(ctx, doc, page, vkey, ch, fwlMods)
@@ -421,14 +465,14 @@ func (e *Editor) dispatchFormCopy(c *ui.Context, cut bool) bool {
 			}
 			var changed bool
 			if cut && doc.CanFillForms() {
-				e.ensureFormPreStash(docCtx, eng, doc, page)
+				e.ensureFormPreSnapshot(docCtx, eng, doc, page)
 				if res, rErr := eng.FormReplaceText(docCtx, doc, page, ""); rErr == nil && res.Handled {
-					e.formStashDirty = true
+					e.formPreDirty = true
 					changed = true
 				}
 			}
 			snap := e.workerHistory.snapshot()
-			if e.formStashDirty {
+			if e.formPreDirty {
 				snap.dirty, snap.canUndo = true, true
 			}
 			e.v.deliver(docCtx, func() bool {
@@ -470,7 +514,7 @@ func (e *Editor) dispatchFormPaste(c *ui.Context) bool {
 }
 
 func (e *Editor) dispatchFormInput(page int, fn func(context.Context, *engine, *document, int) (pdfium.FormEventResult, error)) {
-	docID, docCtx := e.v.document, e.v.docContext
+	docID, docCtx, focusGen := e.v.document, e.v.docContext, e.formFocusGen
 	e.v.worker.submitEdit(&editJob{
 		ctx:      docCtx,
 		document: docID,
@@ -480,22 +524,25 @@ func (e *Editor) dispatchFormInput(page int, fn func(context.Context, *engine, *
 			}
 			e.ensureWorkerHistory(docID)
 			if doc.CanFillForms() {
-				e.ensureFormPreStash(docCtx, eng, doc, page)
+				e.ensureFormPreSnapshot(docCtx, eng, doc, page)
 			}
 			res, err := fn(docCtx, eng, doc, page)
 			if err != nil {
 				return
 			}
 			if res.Changed {
-				e.formStashDirty = true
+				e.formPreDirty = true
 			}
 			snap := e.workerHistory.snapshot()
-			if e.formStashDirty {
+			if e.formPreDirty {
 				snap.dirty, snap.canUndo = true, true
 			}
 			e.v.deliver(docCtx, func() bool {
 				if e.v.document != docID {
 					return false
+				}
+				if e.formFocusGen == focusGen {
+					e.formTextFocused = res.TextFocused
 				}
 				e.histSnap = snap
 				if res.Changed {
@@ -511,6 +558,8 @@ func (e *Editor) dispatchFormInput(page int, fn func(context.Context, *engine, *
 					if _, hadForm := e.formReq[page]; hadForm {
 						e.formReq[page] = rev
 					}
+				} else {
+					e.v.notify()
 				}
 				return true
 			})

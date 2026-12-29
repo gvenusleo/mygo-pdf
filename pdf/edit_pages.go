@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 )
@@ -21,6 +22,9 @@ const (
 // RotatePages persistently rotates the given 1-based pages by quarterTurns clockwise.
 func (e *Editor) RotatePages(ctx context.Context, pages []int, quarterTurns int) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireAssemble(); err != nil {
 		return err
 	}
 	indices, err := e.toZeroBasedUnique(pages)
@@ -58,6 +62,9 @@ func (e *Editor) CropPage(ctx context.Context, page int, rect PageRect) error {
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireModify(); err != nil {
+		return err
+	}
 	idx, err := e.checkPage(page)
 	if err != nil {
 		return err
@@ -93,6 +100,9 @@ func (e *Editor) ResetCrop(ctx context.Context, pages []int) error {
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireModify(); err != nil {
+		return err
+	}
 	indices, err := e.toZeroBasedUnique(pages)
 	if err != nil {
 		return err
@@ -126,6 +136,9 @@ func (e *Editor) ResetCrop(ctx context.Context, pages []int) error {
 // A zero size defaults to A4 (595.28 x 841.89 pt).
 func (e *Editor) InsertBlankPage(ctx context.Context, afterPage int, size PageSize) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireAssemble(); err != nil {
 		return err
 	}
 	if afterPage < 0 || afterPage > len(e.v.pages) {
@@ -165,6 +178,9 @@ func (e *Editor) InsertBlankPage(ctx context.Context, afterPage int, size PageSi
 // DeletePages removes the specified 1-based pages with lossless stash-backed undo.
 func (e *Editor) DeletePages(ctx context.Context, pages []int) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireAssemble(); err != nil {
 		return err
 	}
 	indices, err := e.toZeroBasedUnique(pages)
@@ -221,6 +237,9 @@ func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireAssemble(); err != nil {
+		return err
+	}
 	if len(pages) == 0 {
 		return fmt.Errorf("%w: empty page list", ErrInvalidPage)
 	}
@@ -250,11 +269,23 @@ func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error
 		if isIdentityMap(oldToNew) {
 			return editOutcome{noOp: true}, historyOp{}, nil
 		}
-		invOrder := slices.Clone(oldToNew)
+		// Moving a contiguous ascending block is directly reversible in O(len(indices))
+		// instead of rewriting the full document page tree via invOrder.
+		var undoIndices []int
+		undoDest := 0
+		if contiguousAscending(indices) {
+			undoIndices = make([]int, len(indices))
+			for i := range undoIndices {
+				undoIndices[i] = destIndex + i
+			}
+			undoDest = indices[0]
+		} else {
+			undoIndices = slices.Clone(oldToNew)
+		}
 		outcome := editOutcome{pages: sizes, oldToNew: oldToNew}
 		op := historyOp{
 			undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
-				m, s, err := eng.MovePages(ctx, doc, invOrder, 0)
+				m, s, err := eng.MovePages(ctx, doc, undoIndices, undoDest)
 				return editOutcome{pages: s, oldToNew: m}, err
 			},
 			redo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
@@ -265,6 +296,15 @@ func (e *Editor) MovePages(ctx context.Context, pages []int, destPage int) error
 		return outcome, op, nil
 	})
 	return nil
+}
+
+func contiguousAscending(indices []int) bool {
+	for i := 1; i < len(indices); i++ {
+		if indices[i] != indices[i-1]+1 {
+			return false
+		}
+	}
+	return len(indices) > 0
 }
 
 func isIdentityMap(m []int) bool {
@@ -282,21 +322,18 @@ func (e *Editor) ImportPages(ctx context.Context, src []byte, srcPassword string
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireAssemble(); err != nil {
+		return err
+	}
 	if len(src) == 0 {
 		return ErrInvalidPDF
 	}
 	if len(src) > MaxPDFBytes {
 		return ErrLimit
 	}
-	if afterPage < 0 || afterPage > len(e.v.pages) {
-		return fmt.Errorf("%w: %d", ErrInvalidPage, afterPage)
-	}
-	zeroSrc := make([]int, len(srcPages))
-	for i, p := range srcPages {
-		if p < 1 {
-			return fmt.Errorf("%w: source page %d", ErrInvalidPage, p)
-		}
-		zeroSrc[i] = p - 1
+	zeroSrc, err := e.validateImportArgs(srcPages, afterPage)
+	if err != nil {
+		return err
 	}
 	insertAt := afterPage
 	srcCopy := bytes.Clone(src)
@@ -345,9 +382,118 @@ func (e *Editor) ImportPages(ctx context.Context, src []byte, srcPassword string
 	return nil
 }
 
+// ImportPagesReaderAt imports 1-based srcPages (or all pages when empty) from a
+// random-access source without copying the full PDF into memory. Keep src open
+// and stable until the returned released channel closes. When an error is
+// returned synchronously, released is already closed.
+func (e *Editor) ImportPagesReaderAt(ctx context.Context, src io.ReaderAt, size int64, srcPassword string, srcPages []int, afterPage int) (released <-chan struct{}, err error) {
+	done := make(chan struct{})
+	release := sync.OnceFunc(func() { close(done) })
+	if err := e.beginMutation(ctx); err != nil {
+		release()
+		return done, err
+	}
+	if err := e.requireAssemble(); err != nil {
+		release()
+		return done, err
+	}
+	if src == nil || size <= 0 {
+		release()
+		return done, ErrInvalidPDF
+	}
+	if size > MaxPDFBytes {
+		release()
+		return done, ErrLimit
+	}
+	zeroSrc, err := e.validateImportArgs(srcPages, afterPage)
+	if err != nil {
+		release()
+		return done, err
+	}
+	insertAt := afterPage
+	_, linked, cleanup := e.linkContext(ctx)
+	docID, docCtx := e.v.document, e.v.docContext
+	finishAll := sync.OnceFunc(func() {
+		cleanup()
+		release()
+	})
+	e.v.worker.submitEdit(&editJob{
+		ctx:      linked,
+		document: docID,
+		onCancel: finishAll,
+		run: func(eng *engine, doc *document) {
+			defer finishAll()
+			if linked.Err() != nil || doc == nil || doc.ID != docID {
+				return
+			}
+			e.ensureWorkerHistory(docID)
+			e.flushPendingFormHistory(docCtx, eng, doc)
+			oldCount := len(doc.Pages)
+			added, sizes, importErr := eng.ImportPagesReader(linked, doc, src, size, srcPassword, zeroSrc, insertAt)
+			// Release src as soon as PDFium finishes importing so callers waiting on
+			// released before pumping UI updates cannot deadlock with publishResult.
+			release()
+			if importErr != nil {
+				e.publishResult(docCtx, docID, editOutcome{}, e.workerHistory.snapshot(), importErr)
+				return
+			}
+			addedRange := make([]int, added)
+			for i := range added {
+				addedRange[i] = insertAt + i
+			}
+			stashIDs, stashErr := eng.StashPages(docCtx, doc, addedRange)
+			if stashErr != nil {
+				// Without a stash snapshot we cannot redo after releasing src; roll back cleanly.
+				_, _ = eng.DeletePages(docCtx, doc, addedRange)
+				e.publishResult(docCtx, docID, editOutcome{}, e.workerHistory.snapshot(), stashErr)
+				return
+			}
+			outcome := editOutcome{
+				dirtyPages: addedRange,
+				pages:      sizes,
+				oldToNew:   insertPageMap(oldCount, insertAt, added),
+			}
+			op := historyOp{
+				stashIDs: stashIDs,
+				undo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
+					before := len(doc.Pages)
+					s, err := eng.DeletePages(ctx, doc, addedRange)
+					return editOutcome{pages: s, oldToNew: deletePageMap(before, addedRange)}, err
+				},
+				redo: func(ctx context.Context, eng *engine, doc *document) (editOutcome, error) {
+					before := len(doc.Pages)
+					s, err := eng.RestoreStashedPages(ctx, doc, addedRange, stashIDs, false)
+					return editOutcome{dirtyPages: addedRange, pages: s, oldToNew: insertPageMap(before, insertAt, added)}, err
+				},
+			}
+			dropped := e.workerHistory.push(op)
+			eng.DropStashedPages(doc, dropped)
+			e.publishResult(docCtx, docID, outcome, e.workerHistory.snapshot(), nil)
+		},
+	})
+	return done, nil
+}
+
+func (e *Editor) validateImportArgs(srcPages []int, afterPage int) ([]int, error) {
+	if afterPage < 0 || afterPage > len(e.v.pages) {
+		return nil, fmt.Errorf("%w: %d", ErrInvalidPage, afterPage)
+	}
+	zeroSrc := make([]int, len(srcPages))
+	for i, p := range srcPages {
+		if p < 1 {
+			return nil, fmt.Errorf("%w: source page %d", ErrInvalidPage, p)
+		}
+		zeroSrc[i] = p - 1
+	}
+	return zeroSrc, nil
+}
+
 // FlattenPage bakes annotations and form fields on a 1-based page into static content.
 func (e *Editor) FlattenPage(ctx context.Context, page int, target FlattenTarget) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireModify(); err != nil {
 		return err
 	}
 	idx, err := e.checkPage(page)

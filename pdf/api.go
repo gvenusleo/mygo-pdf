@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -186,6 +187,9 @@ func (v *Viewer) LoadReaderAt(ctx context.Context, reader io.ReaderAt, size int6
 }
 
 func (v *Viewer) load(ctx context.Context, job *loadJob, mode LoadMode) uint64 {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if v.closed || ctx.Err() != nil {
 		job.releaseSource()
 		return 0
@@ -299,7 +303,7 @@ func (v *Viewer) OnChange(fn func(State)) func() {
 }
 
 func (v *Viewer) notify() {
-	if len(v.subscribers) == 0 || v.notificationQueued || v.State() == v.lastState {
+	if len(v.subscribers) == 0 || v.notificationQueued || statesEqual(v.State(), v.lastState) {
 		return
 	}
 	v.notificationQueued = true
@@ -309,17 +313,43 @@ func (v *Viewer) notify() {
 			return
 		}
 		s := v.State()
-		if s == v.lastState {
+		if statesEqual(s, v.lastState) {
 			return
 		}
 		v.lastState = s
 		for id := range v.subscribers {
-			if v.closed || v.State() != s {
+			if v.closed || !statesEqual(v.State(), s) {
 				break
 			}
 			v.subscribers[id](s)
 		}
 	})
+}
+
+// statesEqual compares two viewer snapshots without panicking when an error
+// field holds an uncomparable host error type (for example, a struct with slices).
+func statesEqual(a, b State) bool {
+	if !errorsEqual(a.Err, b.Err) || !errorsEqual(a.Find.Err, b.Find.Err) || !errorsEqual(a.Edit.Err, b.Edit.Err) {
+		return false
+	}
+	a.Err, b.Err = nil, nil
+	a.Find.Err, b.Find.Err = nil, nil
+	a.Edit.Err, b.Edit.Err = nil, nil
+	return a == b
+}
+
+func errorsEqual(a, b error) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return a.Error() == b.Error()
 }
 
 // CopySelection copies the current text selection to the system clipboard.

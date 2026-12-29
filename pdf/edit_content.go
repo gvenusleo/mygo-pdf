@@ -35,6 +35,9 @@ func (e *Editor) InsertText(ctx context.Context, page int, spec TextInsertSpec) 
 	if err := e.beginMutation(ctx); err != nil {
 		return err
 	}
+	if err := e.requireModify(); err != nil {
+		return err
+	}
 	idx, err := e.checkPage(page)
 	if err != nil {
 		return err
@@ -62,6 +65,9 @@ func (e *Editor) InsertText(ctx context.Context, page int, spec TextInsertSpec) 
 // and raw JPEG bytes are embedded directly without re-encoding.
 func (e *Editor) InsertImage(ctx context.Context, page int, spec ImageInsertSpec) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireModify(); err != nil {
 		return err
 	}
 	idx, err := e.checkPage(page)

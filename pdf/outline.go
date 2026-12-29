@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"context"
+	"sync"
 
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 )
@@ -34,39 +35,79 @@ type outlineFrame struct {
 }
 
 type outlineJob struct {
-	ctx    context.Context
-	result OutlineResult
-	apply  func(OutlineResult)
-	frames []outlineFrame
-	seen   map[uintptr]struct{}
+	origCtx context.Context
+	ctx     context.Context
+	result  OutlineResult
+	finish  func(OutlineResult)
+	frames  []outlineFrame
+	seen    map[uintptr]struct{}
 }
 
 // ReadOutline schedules a snapshot and calls onResult on the window thread.
-// A newer request or load, cancellation, Clear, or Close retires the request.
-// It returns zero if the viewer is closed, loading, or without a document,
-// the context is already canceled, or the callback is nil.
+// Once a non-zero request ID is returned, onResult is guaranteed to be called
+// (with an error if canceled, superseded by a newer request or load, cleared,
+// or closed). It returns zero if the viewer is closed, loading, or without a
+// document, the context is already canceled, or the callback is nil.
 func (v *Viewer) ReadOutline(ctx context.Context, onResult func(OutlineResult)) uint64 {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if v.closed || v.cancelLoad != nil || v.document == 0 || ctx.Err() != nil || onResult == nil {
 		return 0
 	}
 	v.cancelOutlineRequest()
+	origCtx := ctx
 	ctx, v.cancelOutline = context.WithCancel(ctx)
 	v.outlineID++
-	job := &outlineJob{ctx: ctx, apply: onResult, seen: make(map[uintptr]struct{}),
-		result: OutlineResult{RequestGeneration: v.outlineID, DisplayedGeneration: v.document}}
+	reqID, docID := v.outlineID, v.document
+	var doneOnce sync.Once
+	finish := func(res OutlineResult) {
+		doneOnce.Do(func() {
+			v.publish(func() {
+				if v.outlineID == reqID && v.activeOutline != nil && v.activeOutline.result.RequestGeneration == reqID {
+					v.activeOutline = nil
+					if v.cancelOutline != nil {
+						v.cancelOutline()
+						v.cancelOutline = nil
+					}
+				}
+				onResult(res)
+			})
+		})
+	}
+	job := &outlineJob{
+		origCtx: origCtx,
+		ctx:     ctx,
+		finish:  finish,
+		seen:    make(map[uintptr]struct{}),
+		result:  OutlineResult{RequestGeneration: reqID, DisplayedGeneration: docID},
+	}
 	job.frames = []outlineFrame{{into: &job.result.Entries, depth: 1}}
+	v.activeOutline = job
 	w := v.worker
 	w.mu.Lock()
 	w.outline = job
 	w.mu.Unlock()
 	w.signal()
-	return v.outlineID
+	return reqID
 }
 
 func (v *Viewer) cancelOutlineRequest() {
 	if v.cancelOutline != nil {
 		v.cancelOutline()
 		v.cancelOutline = nil
+	}
+	if job := v.activeOutline; job != nil {
+		v.activeOutline = nil
+		err := job.origCtx.Err()
+		if err == nil {
+			err = ErrDocumentClosed
+		}
+		job.finish(OutlineResult{
+			RequestGeneration:   job.result.RequestGeneration,
+			DisplayedGeneration: job.result.DisplayedGeneration,
+			Err:                 err,
+		})
 	}
 }
 
@@ -92,16 +133,21 @@ func (v *Viewer) readOutlineStep(e *engine, doc *document, job *outlineJob) {
 	}
 	w.mu.Unlock()
 	if job.ctx.Err() != nil {
+		err := job.origCtx.Err()
+		if err == nil {
+			err = ErrDocumentClosed
+		}
+		job.finish(OutlineResult{
+			RequestGeneration:   job.result.RequestGeneration,
+			DisplayedGeneration: job.result.DisplayedGeneration,
+			Err:                 err,
+		})
 		return
 	}
-	v.deliver(job.ctx, func() bool {
-		if job.ctx.Err() != nil || v.outlineID != job.result.RequestGeneration || v.document != job.result.DisplayedGeneration {
-			return false
-		}
-		v.cancelOutlineRequest()
-		job.apply(job.result)
-		return true
-	})
+	if doc == nil || doc.ID != job.result.DisplayedGeneration {
+		job.result.Err = ErrDocumentClosed
+	}
+	job.finish(job.result)
 }
 
 func (v *Viewer) advanceOutline(e *engine, doc *document, job *outlineJob) bool {

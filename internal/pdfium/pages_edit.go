@@ -46,7 +46,7 @@ func (e *Engine) RotatePages(ctx context.Context, doc *Document, pages []int, de
 	doc.contentAreas = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			sizes, err = nil, readErr
 		}
 	}()
@@ -97,7 +97,7 @@ func (e *Engine) CropPage(ctx context.Context, doc *Document, pageIndex int, rec
 	doc.contentAreas = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			prev, sizes, err = PageCropState{}, nil, readErr
 		}
 	}()
@@ -169,7 +169,7 @@ func (e *Engine) ResetCrop(ctx context.Context, doc *Document, pages []int) (pre
 	doc.contentAreas = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			prevs, sizes, changed, err = nil, nil, false, readErr
 		}
 	}()
@@ -236,7 +236,7 @@ func (e *Engine) RestoreCropStates(ctx context.Context, doc *Document, states []
 	doc.contentAreas = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			sizes, err = nil, readErr
 		}
 	}()
@@ -309,9 +309,10 @@ func (e *Engine) InsertBlankPage(ctx context.Context, doc *Document, insertAt in
 	}
 	e.resetFormEnvLocked(doc)
 	doc.contentAreas = nil
+	doc.annotAliases = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			sizes, err = nil, readErr
 		}
 	}()
@@ -353,9 +354,10 @@ func (e *Engine) DeletePages(ctx context.Context, doc *Document, pages []int) (s
 	}
 	e.resetFormEnvLocked(doc)
 	doc.contentAreas = nil
+	doc.annotAliases = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			sizes, err = nil, readErr
 		}
 	}()
@@ -408,9 +410,10 @@ func (e *Engine) MovePages(ctx context.Context, doc *Document, pages []int, dest
 	}
 	e.resetFormEnvLocked(doc)
 	doc.contentAreas = nil
+	doc.annotAliases = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			oldToNew, sizes, err = nil, nil, readErr
 		}
 	}()
@@ -443,17 +446,41 @@ func (e *Engine) MovePages(ctx context.Context, doc *Document, pages []int, dest
 // ImportPages imports 0-based srcPages (or all pages when empty) from srcData
 // into doc at 0-based insertAt. Returns the number of imported pages and updated sizes.
 func (e *Engine) ImportPages(ctx context.Context, doc *Document, srcData []byte, srcPassword string, srcPages []int, insertAt int) (added int, sizes []render.PageSize, err error) {
-	if doc == nil {
-		return 0, nil, ErrInvalidPDF
-	}
-	if e.importPagesByIndex == nil {
-		return 0, nil, fmt.Errorf("%w: PDFium page import unavailable", ErrUnsupported)
-	}
 	if len(srcData) == 0 {
 		return 0, nil, ErrInvalidPDF
 	}
 	if len(srcData) > MaxPDFBytes {
 		return 0, nil, ErrLimit
+	}
+	return e.importPagesFromSource(ctx, doc, srcPages, insertAt, func() (uintptr, *fileSource, func(), error) {
+		handle, cleanup, err := e.openSourceHandle(srcData, srcPassword)
+		return handle, nil, cleanup, err
+	})
+}
+
+// ImportPagesReader imports 0-based srcPages (or all pages when empty) from a
+// random-access reader without loading the full source PDF into Go memory.
+func (e *Engine) ImportPagesReader(ctx context.Context, doc *Document, src io.ReaderAt, srcSize int64, srcPassword string, srcPages []int, insertAt int) (added int, sizes []render.PageSize, err error) {
+	if e.loadCustom == nil {
+		return 0, nil, fmt.Errorf("%w: PDFium reader loading unavailable", ErrUnsupported)
+	}
+	if src == nil || srcSize <= 0 {
+		return 0, nil, ErrInvalidPDF
+	}
+	if srcSize > MaxPDFBytes {
+		return 0, nil, ErrLimit
+	}
+	return e.importPagesFromSource(ctx, doc, srcPages, insertAt, func() (uintptr, *fileSource, func(), error) {
+		return e.openSourceReaderHandle(ctx, src, srcSize, srcPassword)
+	})
+}
+
+func (e *Engine) importPagesFromSource(ctx context.Context, doc *Document, srcPages []int, insertAt int, openSrc func() (uintptr, *fileSource, func(), error)) (added int, sizes []render.PageSize, err error) {
+	if doc == nil {
+		return 0, nil, ErrInvalidPDF
+	}
+	if e.importPagesByIndex == nil {
+		return 0, nil, fmt.Errorf("%w: PDFium page import unavailable", ErrUnsupported)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -469,7 +496,7 @@ func (e *Engine) ImportPages(ctx context.Context, doc *Document, srcData []byte,
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	srcHandle, cleanupSrc, err := e.openSourceHandle(srcData, srcPassword)
+	srcHandle, srcFile, cleanupSrc, err := openSrc()
 	if err != nil {
 		return 0, nil, err
 	}
@@ -487,10 +514,13 @@ func (e *Engine) ImportPages(ctx context.Context, doc *Document, srcData []byte,
 	}
 	e.resetFormEnvLocked(doc)
 	doc.contentAreas = nil
+	doc.annotAliases = nil
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			added, sizes, err = 0, nil, readErr
+		} else if srcFile != nil && srcFile.err != nil {
+			added, sizes, err = 0, nil, srcFile.err
 		}
 	}()
 	if e.importPagesByIndex(doc.handle, srcHandle, &indices[0], cLong(len(indices)), int32(insertAt)) == 0 {
@@ -512,6 +542,42 @@ func (e *Engine) ImportPages(ctx context.Context, doc *Document, srcData []byte,
 	}
 	doc.Pages = slices.Insert(slices.Clone(doc.Pages), insertAt, importedSizes...)
 	return len(indices), slices.Clone(doc.Pages), nil
+}
+
+func (e *Engine) openSourceReaderHandle(ctx context.Context, reader io.ReaderAt, size int64, password string) (uintptr, *fileSource, func(), error) {
+	if strings.ContainsRune(password, 0) {
+		return 0, nil, nil, fmt.Errorf("%w: password contains NUL", ErrInvalidPDF)
+	}
+	src := &fileSource{reader: reader, size: size, ctx: ctx}
+	fileToken++
+	src.token = fileToken
+	fileSources[src.token] = src
+	access := fileAccess{length: cLong(size), read: fileReader(), token: src.token}
+	var pin runtime.Pinner
+	pin.Pin(&access)
+	var pass *byte
+	if password != "" {
+		buf := cString(password)
+		defer clear(buf)
+		pass = &buf[0]
+	}
+	handle, code := e.loadCustom(&access, pass)
+	pin.Unpin()
+	if handle == 0 {
+		readErr := src.err
+		delete(fileSources, src.token)
+		if readErr != nil {
+			return 0, nil, nil, readErr
+		}
+		if code == 4 {
+			return 0, nil, nil, ErrPassword
+		}
+		return 0, nil, nil, fmt.Errorf("%w (PDFium error %d)", ErrInvalidPDF, code)
+	}
+	return handle, src, func() {
+		e.closeDocument(handle)
+		delete(fileSources, src.token)
+	}, nil
 }
 
 func (e *Engine) openSourceHandle(srcData []byte, password string) (uintptr, func(), error) {
@@ -613,11 +679,14 @@ func (e *Engine) ExportPages(ctx context.Context, doc *Document, w io.Writer, pa
 	}
 	defer e.closeDocument(dst)
 	if e.importPagesByIndex(dst, doc.handle, &indices[0], cLong(len(indices)), 0) == 0 {
+		if doc.source != nil && doc.source.err != nil {
+			return doc.source.err
+		}
 		return fmt.Errorf("PDFium failed to copy pages for export")
 	}
 	// A freshly created export document has no base stream for incremental updates.
 	opts.Incremental = false
-	return e.saveHandle(ctx, dst, w, opts)
+	return e.saveHandle(ctx, doc, dst, w, opts)
 }
 
 // FlattenPage bakes annotations and form fields on a 0-based page into static content.
@@ -641,9 +710,10 @@ func (e *Engine) FlattenPage(ctx context.Context, doc *Document, pageIndex int, 
 	}
 	e.resetFormEnvLocked(doc)
 	doc.contentAreas = nil
+	delete(doc.annotAliases, pageIndex)
 	doc.startRead(ctx)
 	defer func() {
-		if readErr := doc.finishRead(); readErr != nil && err == nil {
+		if readErr := doc.finishRead(); readErr != nil {
 			changed, err = false, readErr
 		}
 	}()

@@ -11,11 +11,14 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/gvenusleo/mygo-pdf/internal/layout"
 	"github.com/gvenusleo/mygo-pdf/internal/pdfium"
 )
 
-const maxCachedAnnotPages = 64
+const (
+	maxCachedAnnotPages = 64
+	maxImageDim         = 16384
+	maxImagePixels      = 64_000_000
+)
 
 type pendingImageSpec struct {
 	img     image.Image
@@ -65,9 +68,9 @@ type Editor struct {
 	// Owned exclusively by the worker goroutine; never touched on the UI thread.
 	workerHistory    editHistory
 	workerHistoryDoc uint64
-	formStashPage    int
-	formStashID      uint64
-	formStashDirty   bool
+	formPrePage      int
+	formPreFields    []pdfium.FormField
+	formPreDirty     bool
 }
 
 func newEditor(v *Viewer) *Editor {
@@ -82,7 +85,7 @@ func newEditor(v *Viewer) *Editor {
 		pendingTargetRev: make(map[int]uint64),
 		formFocusedPage:  -1,
 		workerHistory:    newEditHistory(maxUndoHistory),
-		formStashPage:    -1,
+		formPrePage:      -1,
 	}
 }
 
@@ -117,9 +120,9 @@ func (e *Editor) resetForDocument(doc uint64, canModify, canAssemble, canAnnotat
 func (e *Editor) resetWorkerHistory() {
 	e.workerHistory.reset()
 	e.workerHistoryDoc = 0
-	e.formStashPage = -1
-	e.formStashID = 0
-	e.formStashDirty = false
+	e.formPrePage = -1
+	e.formPreFields = nil
+	e.formPreDirty = false
 }
 
 func (e *Editor) resetFormFocusUI() {
@@ -144,9 +147,9 @@ func (e *Editor) ensureWorkerHistory(docID uint64) {
 	if e.workerHistoryDoc != docID {
 		e.workerHistory.reset()
 		e.workerHistoryDoc = docID
-		e.formStashPage = -1
-		e.formStashID = 0
-		e.formStashDirty = false
+		e.formPrePage = -1
+		e.formPreFields = nil
+		e.formPreDirty = false
 	}
 }
 
@@ -155,7 +158,7 @@ func (e *Editor) state() EditState {
 	if e.selected != "" {
 		if e.selectedPage >= 0 {
 			selPage = e.selectedPage + 1
-		} else if p := e.findCachedAnnotPage(e.selected); p >= 0 {
+		} else if p := e.findAnnotPage(e.selected); p >= 0 {
 			e.selectedPage = p
 			selPage = p + 1
 		}
@@ -181,22 +184,15 @@ func (e *Editor) state() EditState {
 }
 
 // SelectedAnnotation returns a copy of the currently selected annotation from
-// the viewer's UI-thread cache (including newly created pending annotations),
+// the viewer's UI-thread cache (preferring the latest optimistic overlay state),
 // or false when nothing is selected.
 func (e *Editor) SelectedAnnotation() (Annotation, bool) {
 	if e == nil || e.v.closed || e.selected == "" {
 		return Annotation{}, false
 	}
-	a, ok := e.findCachedAnnot(e.selected)
+	a, ok := e.findAnnotOrPending(e.selected)
 	if !ok {
-		if e.selectedPage >= 0 {
-			if ov, found := e.findPendingOverlay(e.selectedPage, e.selected); found {
-				a, ok = ov.annot, true
-			}
-		}
-		if !ok {
-			return Annotation{}, false
-		}
+		return Annotation{}, false
 	}
 	a.Quads = slices.Clone(a.Quads)
 	a.Strokes = cloneStrokes(a.Strokes)
@@ -246,21 +242,6 @@ func (e *Editor) SetHiddenAnnotation(id AnnotationID) {
 	}
 }
 
-func (e *Editor) findAnnotPage(id AnnotationID) int {
-	if id == "" {
-		return -1
-	}
-	if p := e.findCachedAnnotPage(id); p >= 0 {
-		return p
-	}
-	for _, ov := range e.pendingOverlays {
-		if ov.annotID == id {
-			return ov.page
-		}
-	}
-	return -1
-}
-
 func (e *Editor) refreshHiddenDragBase() {
 	if e.hiddenAnnot == "" {
 		return
@@ -297,6 +278,34 @@ func (e *Editor) beginMutation(ctx context.Context) error {
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
+	}
+	return nil
+}
+
+func (e *Editor) requireAnnotate() error {
+	if !e.canAnnotate {
+		return ErrPermission
+	}
+	return nil
+}
+
+func (e *Editor) requireModify() error {
+	if !e.canModify {
+		return ErrPermission
+	}
+	return nil
+}
+
+func (e *Editor) requireAssemble() error {
+	if !e.canAssemble {
+		return ErrPermission
+	}
+	return nil
+}
+
+func (e *Editor) requireFillForms() error {
+	if !e.canFillForms {
+		return ErrPermission
 	}
 	return nil
 }
@@ -345,7 +354,7 @@ func (e *Editor) setSelected(id AnnotationID, page int) {
 		e.selectedPage = page
 		return
 	}
-	e.selectedPage = e.findCachedAnnotPage(id)
+	e.selectedPage = e.findAnnotPage(id)
 }
 
 func (e *Editor) bumpPendingTargetRev(page int) uint64 {
@@ -391,6 +400,44 @@ func (e *Editor) SetTool(tool Tool) {
 	e.v.redraw()
 }
 
+// CancelCrop clears any staged or in-progress crop box and returns to [ToolSelect].
+func (e *Editor) CancelCrop() {
+	if e == nil || e.v.closed {
+		return
+	}
+	if !e.cropBox.active && !isCropDrag(e.drag.mode) && e.tool != ToolCrop {
+		return
+	}
+	e.cropBox = pendingCropBox{}
+	if isCropDrag(e.drag.mode) {
+		e.drag = editDragState{}
+	}
+	if e.tool == ToolCrop {
+		e.tool = ToolSelect
+	}
+	e.overlayRev++
+	e.v.redraw()
+}
+
+// ClearPendingImage discards any staged image for [ToolImage] and returns to [ToolSelect].
+func (e *Editor) ClearPendingImage() {
+	if e == nil || e.v.closed {
+		return
+	}
+	if e.pendingImage == nil && e.drag.mode != dragImage && e.tool != ToolImage {
+		return
+	}
+	e.pendingImage = nil
+	if e.drag.mode == dragImage {
+		e.drag = editDragState{}
+	}
+	if e.tool == ToolImage {
+		e.tool = ToolSelect
+	}
+	e.overlayRev++
+	e.v.redraw()
+}
+
 // SetPendingImage stages an image (or PNG/JPEG bytes, such as a handwritten
 // signature) for interactive placement and switches to [ToolImage]. Clicking or
 // dragging on any page places an editable [AnnotationImage].
@@ -398,11 +445,21 @@ func (e *Editor) SetPendingImage(spec ImageInsertSpec) error {
 	if err := e.checkReady(); err != nil {
 		return err
 	}
+	if err := e.requireAnnotate(); err != nil {
+		return err
+	}
 	img := spec.Image
 	raw := bytes.Clone(spec.Data)
 	if img == nil {
 		if len(raw) == 0 {
 			return fmt.Errorf("image or encoded image data is required")
+		}
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			return fmt.Errorf("decode image: %w", err)
+		}
+		if err := validateImageDimensions(cfg.Width, cfg.Height); err != nil {
+			return err
 		}
 		decoded, _, err := image.Decode(bytes.NewReader(raw))
 		if err != nil {
@@ -412,8 +469,8 @@ func (e *Editor) SetPendingImage(spec ImageInsertSpec) error {
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
-		return fmt.Errorf("image has empty bounds")
+	if err := validateImageDimensions(w, h); err != nil {
+		return err
 	}
 	var rawJPEG []byte
 	if len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff {
@@ -426,7 +483,22 @@ func (e *Editor) SetPendingImage(spec ImageInsertSpec) error {
 		width:   w,
 		height:  h,
 	}
+	wasImageTool := e.tool == ToolImage
 	e.SetTool(ToolImage)
+	if wasImageTool {
+		e.overlayRev++
+		e.v.redraw()
+	}
+	return nil
+}
+
+func validateImageDimensions(w, h int) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("image has empty bounds")
+	}
+	if w > maxImageDim || h > maxImageDim || int64(w)*int64(h) > maxImagePixels {
+		return fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrLimit, w, h)
+	}
 	return nil
 }
 
@@ -434,6 +506,9 @@ func (e *Editor) SetPendingImage(spec ImageInsertSpec) error {
 // Returns [ErrNotFound] when no crop box is staged.
 func (e *Editor) ApplyCrop(ctx context.Context) error {
 	if err := e.beginMutation(ctx); err != nil {
+		return err
+	}
+	if err := e.requireModify(); err != nil {
 		return err
 	}
 	if !e.cropBox.active {
@@ -519,11 +594,11 @@ func (e *Editor) MarkSaved(saveID uint64) {
 			}
 			e.ensureWorkerHistory(docID)
 			if saveID == 0 {
-				e.flushPendingFormHistory(context.Background(), eng, doc)
+				e.flushPendingFormHistory(docCtx, eng, doc)
 			}
 			e.workerHistory.markSaved(saveID)
 			snap := e.workerHistory.snapshot()
-			if e.formStashDirty {
+			if e.formPreDirty {
 				snap.dirty, snap.canUndo = true, true
 			}
 			e.v.deliver(docCtx, func() bool {
@@ -561,7 +636,7 @@ func (e *Editor) Undo(ctx context.Context) error {
 				return
 			}
 			e.ensureWorkerHistory(docID)
-			e.flushPendingFormHistory(linked, eng, doc)
+			e.flushPendingFormHistory(docCtx, eng, doc)
 			op, ok := e.workerHistory.peekUndo()
 			if !ok {
 				return
@@ -599,7 +674,7 @@ func (e *Editor) Redo(ctx context.Context) error {
 				return
 			}
 			e.ensureWorkerHistory(docID)
-			e.flushPendingFormHistory(linked, eng, doc)
+			e.flushPendingFormHistory(docCtx, eng, doc)
 			op, ok := e.workerHistory.peekRedo()
 			if !ok {
 				return
@@ -644,20 +719,19 @@ func (e *Editor) submitSaveOp(ctx context.Context, fn func(context.Context, *eng
 	}
 	e.resetFormFocusUI()
 	e.nextReq++
-	reqID, docID := e.nextReq, e.v.document
+	reqID, docID, docCtx := e.nextReq, e.v.document, e.v.docContext
 	var doneOnce sync.Once
 	finish := func(err error) {
 		doneOnce.Do(func() {
 			cleanup()
-			if onDone == nil {
-				return
-			}
 			e.v.publish(func() {
 				if e.v.document == docID && !e.v.closed {
 					e.err = err
 					e.v.notify()
 				}
-				onDone(err)
+				if onDone != nil {
+					onDone(err)
+				}
 			})
 		})
 	}
@@ -685,7 +759,7 @@ func (e *Editor) submitSaveOp(ctx context.Context, fn func(context.Context, *eng
 				return
 			}
 			e.ensureWorkerHistory(docID)
-			e.flushPendingFormHistory(linked, eng, doc)
+			e.flushPendingFormHistory(docCtx, eng, doc)
 			err := fn(linked, eng, doc, reqID)
 			finish(err)
 		},
@@ -707,7 +781,7 @@ func (e *Editor) submitMutation(ctx context.Context, docID uint64, fn func(conte
 				return
 			}
 			e.ensureWorkerHistory(docID)
-			e.flushPendingFormHistory(linked, eng, doc)
+			e.flushPendingFormHistory(docCtx, eng, doc)
 			outcome, op, err := fn(linked, eng, doc)
 			if err == nil && !outcome.noOp {
 				dropped := e.workerHistory.push(op)
@@ -830,258 +904,4 @@ func (e *Editor) applyOutcome(outcome editOutcome) {
 	}
 	e.overlayRev++
 	e.v.redraw()
-}
-
-func (e *Editor) storeAnnotCache(page int, list []Annotation) {
-	e.annots[page] = list
-	e.annotOrder = slices.DeleteFunc(e.annotOrder, func(p int) bool { return p == page })
-	e.annotOrder = append(e.annotOrder, page)
-	e.trimAnnotCaches()
-}
-
-func (e *Editor) trimAnnotCaches() {
-	if len(e.annotOrder) <= maxCachedAnnotPages {
-		return
-	}
-	first, last := e.v.visiblePages()
-	for len(e.annotOrder) > maxCachedAnnotPages {
-		evictIdx := slices.IndexFunc(e.annotOrder, func(p int) bool {
-			return (p < first || p > last) && p != e.selectedPage && p != e.formFocusedPage
-		})
-		if evictIdx < 0 {
-			return
-		}
-		p := e.annotOrder[evictIdx]
-		e.annotOrder = slices.Delete(e.annotOrder, evictIdx, evictIdx+1)
-		delete(e.annots, p)
-		delete(e.annotReq, p)
-		delete(e.formFields, p)
-		delete(e.formReq, p)
-	}
-}
-
-// applyStructuralEdit updates viewer layout and remaps untouched page caches
-// when pages are inserted, deleted, reordered, rotated, or resized. It preserves
-// incremental geometry for reader-backed documents with unmeasured pages.
-func (v *Viewer) applyStructuralEdit(newPages []pageSize, oldToNew []int, dirtyPages []int) {
-	// Cancel stale pending navigation, find, outline, and link focus before shrinking pages.
-	v.pendingNavigation = nil
-	v.clearFind()
-	v.cancelOutlineRequest()
-	v.focusedLink = semanticLinkKey{}
-
-	anchor := v.centerAnchor()
-	merged := mergePageSizes(v.layout.Geometry, newPages, oldToNew)
-	if oldToNew != nil {
-		v.remapCaches(len(merged), oldToNew)
-		if anchor.Page >= 0 && anchor.Page < len(oldToNew) {
-			if mapped := oldToNew[anchor.Page]; mapped >= 0 {
-				anchor.Page = mapped
-			} else {
-				anchor.Page = min(anchor.Page, len(merged)-1)
-				anchor.Fraction = 0
-			}
-		}
-	}
-	v.pages = merged
-	if len(v.pageRev) != len(merged) {
-		grown := make([]uint64, len(merged))
-		copy(grown, v.pageRev)
-		v.pageRev = grown
-	}
-	for _, p := range dirtyPages {
-		if p >= 0 && p < len(v.pageRev) {
-			v.pageRev[p]++
-			delete(v.tilePreviews, p)
-			v.evictPageErrors(p, true)
-			// When page geometry changed in place (Rotate/Crop/ResetCrop), drop the
-			// old-aspect whole-page bitmap so it never stretches into the new bounds.
-			if oldToNew == nil {
-				v.removePage(p)
-				delete(v.dimensionErrors, p)
-			}
-		}
-	}
-	g := buildGeometryFromSizes(merged)
-	v.layout = fitLayout(g, v.viewport())
-	if v.docContext != nil {
-		v.worker.startDimensions(loadPlan{layout: v.layout, keys: []rasterKey{{Document: v.document}}}, v.docContext)
-	}
-	v.restoreCenter(anchor)
-	v.navigation = pageNavigation{}
-	v.hasSelection, v.pointer = false, pointerDrag{}
-	v.clearTiles()
-	v.setRasterDemand(nil, -1, 0, nil)
-	v.redraw()
-}
-
-func mergePageSizes(oldGeom layout.Geometry, newPages []pageSize, oldToNew []int) []pageSize {
-	merged := slices.Clone(newPages)
-	if oldToNew != nil {
-		for oldIdx, newIdx := range oldToNew {
-			if newIdx >= 0 && newIdx < len(merged) && merged[newIdx].Width <= 0 &&
-				oldIdx < oldGeom.Count() && oldGeom.Exact(oldIdx) {
-				merged[newIdx] = oldGeom.Size(oldIdx)
-			}
-		}
-		return merged
-	}
-	for i := range merged {
-		if merged[i].Width <= 0 && i < oldGeom.Count() && oldGeom.Exact(i) {
-			merged[i] = oldGeom.Size(i)
-		}
-	}
-	return merged
-}
-
-func buildGeometryFromSizes(sizes []pageSize) layout.Geometry {
-	hasUnmeasured := false
-	estimate := pageSize{Width: 595.28, Height: 841.89}
-	for _, sz := range sizes {
-		if sz.Width <= 0 || sz.Height <= 0 {
-			hasUnmeasured = true
-		} else if estimate.Width == 595.28 && estimate.Height == 841.89 {
-			estimate = sz
-		}
-	}
-	if !hasUnmeasured {
-		return layout.NewGeometry(sizes)
-	}
-	g := layout.NewIncrementalGeometry(len(sizes), estimate)
-	for i, sz := range sizes {
-		if sz.Width > 0 && sz.Height > 0 {
-			g.SetSize(i, sz)
-		}
-	}
-	return g
-}
-
-func (v *Viewer) remapCaches(newCount int, oldToNew []int) {
-	newRev := make([]uint64, newCount)
-	newCache := make(map[int]cachedPage, len(v.cache))
-	var newCacheSize int
-	v.recency.Init()
-
-	for oldIdx, newIdx := range oldToNew {
-		if newIdx < 0 || newIdx >= newCount {
-			continue
-		}
-		newRev[newIdx] = v.pageRevision(oldIdx)
-		if entry, ok := v.cache[oldIdx]; ok && entry.frame != nil {
-			entry.frame.key.Page = newIdx
-			entry.recency = v.recency.PushFront(newIdx)
-			newCache[newIdx] = entry
-			newCacheSize += entry.frame.frameBytes()
-		}
-	}
-	v.pageRev = newRev
-	v.cache, v.cacheSize = newCache, newCacheSize
-	// Drop cached link/text metadata on structural shifts so internal GoTo links re-resolve cleanly.
-	v.resetMetadata()
-	v.dimensionErrors = nil
-}
-
-// ensureVisibleAnnotations submits lazy, replaceable, lower-priority indexing
-// requests for visible pages so fast scrolling on large PDFs never blocks rendering.
-func (e *Editor) ensureVisibleAnnotations(first, last int) {
-	if e.v.document == 0 || len(e.v.pages) == 0 || e.v.docContext == nil {
-		return
-	}
-	var wanted []geometryKey
-	for page := first; page <= last; page++ {
-		rev := e.v.pageRevision(page)
-		annotRev, hasAnnot := e.annotReq[page]
-		formRev, hasForm := e.formReq[page]
-		if !hasAnnot || annotRev != rev || !hasForm || formRev != rev {
-			wanted = append(wanted, geometryKey{document: e.v.document, page: page, revision: rev})
-		}
-	}
-	if !slices.Equal(wanted, e.annotWanted) {
-		e.annotWanted = wanted
-		e.v.worker.submitAnnotIndex(wanted)
-	}
-}
-
-func (v *Viewer) readAnnotIndex(e *engine, doc *document, key geometryKey, ctx context.Context) {
-	delivered := false
-	if doc != nil && doc.ID == key.document && ctx.Err() == nil && v.editor != nil {
-		rawAnnots, aErr := e.ListAnnotations(ctx, doc, key.page)
-		rawForms, fErr := e.ListFormFields(ctx, doc, key.page)
-		if ctx.Err() == nil && (aErr == nil || fErr == nil) {
-			var annots []Annotation
-			if aErr == nil {
-				annots = convertAnnotations(rawAnnots)
-			}
-			var forms []FormField
-			if fErr == nil {
-				forms = convertFormFields(rawForms)
-			}
-			delivered = v.deliver(ctx, func() bool {
-				if v.document != key.document || v.pageRevision(key.page) != key.revision || v.editor == nil {
-					return false
-				}
-				ed := v.editor
-				if aErr == nil {
-					ed.storeAnnotCache(key.page, annots)
-					ed.annotReq[key.page] = key.revision
-				}
-				if fErr == nil {
-					ed.formFields[key.page] = forms
-					ed.formReq[key.page] = key.revision
-				}
-				ed.annotWanted = slices.DeleteFunc(ed.annotWanted, func(w geometryKey) bool { return w == key })
-				return true
-			})
-		}
-	}
-	w := v.worker
-	w.mu.Lock()
-	if w.cancelPage != nil {
-		w.cancelPage()
-		w.cancelPage = nil
-	}
-	w.inAnnotIndex = geometryKey{}
-	if delivered {
-		w.annotIndex = slices.DeleteFunc(w.annotIndex, func(wanted geometryKey) bool { return wanted == key })
-	}
-	w.mu.Unlock()
-}
-
-func (e *Editor) findCachedAnnotPage(id AnnotationID) int {
-	if id == "" {
-		return -1
-	}
-	if e.selected == id && e.selectedPage >= 0 {
-		if slices.ContainsFunc(e.annots[e.selectedPage], func(a Annotation) bool { return a.ID == id }) {
-			return e.selectedPage
-		}
-	}
-	for page, list := range e.annots {
-		if slices.ContainsFunc(list, func(a Annotation) bool { return a.ID == id }) {
-			return page
-		}
-	}
-	return -1
-}
-
-func (e *Editor) findCachedAnnot(id AnnotationID) (Annotation, bool) {
-	if id == "" {
-		return Annotation{}, false
-	}
-	if e.selected == id && e.selectedPage >= 0 {
-		if list := e.annots[e.selectedPage]; len(list) > 0 {
-			if i := slices.IndexFunc(list, func(a Annotation) bool { return a.ID == id }); i >= 0 {
-				return list[i], true
-			}
-		}
-	}
-	for page, list := range e.annots {
-		if i := slices.IndexFunc(list, func(a Annotation) bool { return a.ID == id }); i >= 0 {
-			if e.selected == id {
-				e.selectedPage = page
-			}
-			return list[i], true
-		}
-	}
-	return Annotation{}, false
 }

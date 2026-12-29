@@ -59,6 +59,9 @@ func (v *Viewer) storeRasterResult(key rasterKey, frame *pageFrame, err error) b
 			v.tiles[key] = cachedPage{frame: frame}
 			v.tileBytes += frame.frameBytes() - oldBytes
 			v.trimTiles()
+			if v.editor != nil && len(v.editor.pendingOverlays) > 0 {
+				v.editor.syncPendingOverlays(key.Page)
+			}
 		} else {
 			entry.failed, entry.err = key, err
 			v.tiles[key] = entry
@@ -70,6 +73,9 @@ func (v *Viewer) storeRasterResult(key rasterKey, frame *pageFrame, err error) b
 		v.cachePage(frame)
 		for v.cacheSize > render.BitmapBudget {
 			v.removePage(v.recency.Back().Value.(int))
+		}
+		if v.editor != nil && len(v.editor.pendingOverlays) > 0 {
+			v.editor.syncPendingOverlays(key.Page)
 		}
 	} else {
 		entry := v.cache[key.Page]

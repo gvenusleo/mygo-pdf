@@ -85,22 +85,32 @@ func (c viewerCommandClient) Command(name string, run bool) bool {
 			return true
 		}
 	}
-	if name != "copy" {
+	switch name {
+	case "copy":
+		if c.v.hasSelection {
+			if run {
+				c.v.copySelection(c.v.ctx)
+			}
+			return true
+		}
+		if c.v.editor != nil && c.v.editor.canCopySelected() {
+			if run {
+				c.v.editor.copySelected(c.v.ctx)
+			}
+			return true
+		}
+		return false
+	case "paste":
+		if c.v.editor != nil && c.v.editor.copiedAnnot != nil {
+			if run {
+				c.v.editor.pasteCopied()
+			}
+			return true
+		}
+		return false
+	default:
 		return false
 	}
-	if c.v.hasSelection {
-		if run {
-			c.v.copySelection(c.v.ctx)
-		}
-		return true
-	}
-	if c.v.editor != nil && c.v.editor.canCopySelected() {
-		if run {
-			c.v.editor.copySelected(c.v.ctx)
-		}
-		return true
-	}
-	return false
 }
 
 type viewportPlacer struct {

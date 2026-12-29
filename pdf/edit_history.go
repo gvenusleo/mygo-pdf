@@ -188,9 +188,15 @@ func (h *editHistory) recordSave(saveID uint64) {
 	if h.saveSeqs == nil {
 		h.saveSeqs = make(map[uint64]uint64)
 	}
-	// Keep the token map bounded to recent saves.
-	if len(h.saveSeqs) > 64 {
-		clear(h.saveSeqs)
+	// Keep the token map bounded to recent saves by evicting the oldest save ID.
+	if len(h.saveSeqs) >= 64 {
+		var oldest uint64
+		for id := range h.saveSeqs {
+			if oldest == 0 || id < oldest {
+				oldest = id
+			}
+		}
+		delete(h.saveSeqs, oldest)
 	}
 	h.saveSeqs[saveID] = h.currentSeq
 }
